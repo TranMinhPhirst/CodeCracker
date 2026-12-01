@@ -34,22 +34,34 @@ async function auditAccessibility(page, screen) {
     win32: 'C:/Program Files/Google/Chrome/Application/chrome.exe',
     darwin: '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'
   };
-  const chrome = spawn(process.env.CHROME_PATH || defaultChrome[process.platform] || 'google-chrome',
-    ['--headless', '--disable-gpu', '--no-first-run', '--remote-debugging-port=0', '--user-data-dir=' + directory,
-      ...(process.env.CODECRACKER_TEST_CA_PIN
-        ? ['--ignore-certificate-errors-spki-list=' + process.env.CODECRACKER_TEST_CA_PIN]
-        : [])],
-    { windowsHide: true });
+  const chromePath = process.env.CHROME_PATH || defaultChrome[process.platform] || 'google-chrome';
+  const chromeArgs = ['--headless', '--disable-gpu', '--no-first-run', '--remote-debugging-port=0', '--user-data-dir=' + directory];
+  // The hosted Linux runner restricts Chrome's user-namespace sandbox. Only use
+  // this option in that runner when Chrome is pointed at the local test fixture.
+  if (process.env.GITHUB_ACTIONS === 'true' && process.platform === 'linux' &&
+      ['127.0.0.1', 'localhost', '[::1]'].includes(new URL(base).hostname)) {
+    chromeArgs.push('--no-sandbox');
+  }
+  if (process.env.CODECRACKER_TEST_CA_PIN) {
+    chromeArgs.push('--ignore-certificate-errors-spki-list=' + process.env.CODECRACKER_TEST_CA_PIN);
+  }
+  const chrome = spawn(chromePath, chromeArgs, { windowsHide: true, stdio: ['ignore', 'ignore', 'pipe'] });
+  let launchError;
+  let chromeStderr = '';
+  chrome.once('error', error => { launchError = error; });
+  chrome.stderr.setEncoding('utf8');
+  chrome.stderr.on('data', chunk => { chromeStderr = (chromeStderr + chunk).slice(-6000); });
   const pages = [];
   let browser;
   try {
     let debug;
     for (let attempt = 0; attempt < 100; attempt++) {
       debug = await fs.readFile(path.join(directory, 'DevToolsActivePort'), 'utf8').catch(() => null);
-      if (debug) break;
+      if (debug || launchError || chrome.exitCode !== null || chrome.signalCode !== null) break;
       await delay(100);
     }
-    assert.ok(debug, 'Chromium did not start. Configure CHROME_PATH.');
+    assert.ok(debug, ['Chromium did not start at ' + chromePath, launchError?.message,
+      chromeStderr.trim(), 'Exit code: ' + chrome.exitCode].filter(Boolean).join('\n'));
     const endpoint = 'http://127.0.0.1:' + debug.trim().split(String.fromCharCode(10))[0];
 
     async function page({ pollingOnly = false } = {}) {
