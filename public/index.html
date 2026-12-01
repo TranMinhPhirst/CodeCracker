@@ -1,261 +1,232 @@
 <!DOCTYPE html>
 <html lang="vi">
-
 <head>
   <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <meta name="description" content="Trò chơi đoán số 4 chữ số & Hoán vị 5 số - 1P & Multi-Player Online">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+  <meta name="theme-color" content="#edf5ef">
+  <meta name="description" content="Giải mật mã bằng gợi ý. Chơi đơn hoặc thách đấu bạn bè trong ba chế độ của Code Cracker.">
   <title>Code Cracker</title>
-  <link rel="icon" type="image/png" href="favicon.png">
-  <link rel="apple-touch-icon" href="favicon.jpg">
-  <link rel="preconnect" href="https://fonts.googleapis.com">
-  <link
-    href="https://fonts.googleapis.com/css2?family=Outfit:wght@400;500;600;700;800&family=JetBrains+Mono:wght@500;700;800&display=swap"
-    rel="stylesheet">
-  <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.1/css/all.min.css">
-  <link rel="stylesheet" href="style.css">
+  <link rel="icon" type="image/svg+xml" sizes="any" href="/brand/codecracker-icon.svg?v=1">
+  <link rel="apple-touch-icon" href="/brand/codecracker-touch.png">
+  <link rel="preload" href="/fonts/bricolage-latin.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="preload" href="/fonts/bricolage-vietnamese.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="/style.css">
+  <script src="/socket.io/socket.io.js" defer></script>
+  <script src="/script.js" defer></script>
 </head>
-
 <body>
-  <div id="app">
-
-    <!-- MENU -->
-    <div id="menu-screen" class="screen active">
-      <div class="menu-wrap">
-        <div class="brand">
-          <div class="brand-tiles" id="brand-tiles">
-            <span class="brand-tile">0</span>
-            <span class="brand-tile">0</span>
-            <span class="brand-tile">0</span>
-            <span class="brand-tile">0</span>
-          </div>
-          <h1><i class="fa-solid fa-gamepad" style="margin-right: 8px; color: var(--green-light);"></i>CODE CRACKER</h1>
-          <p class="tagline">Trò chơi bẻ khóa mật mã Online</p>
-        </div>
-
-        <div class="submode-selector submode-grid-3">
-          <button class="submode-btn active" data-mode="wordle">
-            <i class="fa-solid fa-puzzle-piece mode-icon" style="color: #6aaa64;"></i>
-            <span class="mode-title">Decoder 4D</span>
-            <span class="mode-desc">2 người • 4 lượt</span>
-          </button>
-          <button class="submode-btn" data-mode="highlow">
-            <i class="fa-solid fa-arrow-trend-up mode-icon" style="color: #c9b458;"></i>
-            <span class="mode-title">HighLow Clash</span>
-            <span class="mode-desc">2 người • 15 lượt</span>
-          </button>
-          <button class="submode-btn" data-mode="perm5">
-            <i class="fa-solid fa-shuffle mode-icon" style="color: #c084fc;"></i>
-            <span class="mode-title">PermuRush</span>
-            <span class="mode-desc">2-4 người • Bảng chung</span>
-          </button>
-        </div>
-
-        <div class="menu-actions">
-          <button id="btn-1p" class="btn btn-primary"><i class="fa-solid fa-user"></i> Chơi đơn</button>
-          <button id="btn-2p" class="btn btn-outline"><i class="fa-solid fa-users"></i> Đối kháng</button>
-        </div>
-
-        <div class="rules-box">
-          <p class="rules-title"><i class="fa-solid fa-circle-info"></i> Cách chơi</p>
-
-          <div class="rules-list" id="rules-wordle">
-            <div class="rule-item">
-              <span class="rule-tile correct">3</span>
-              <span>Đúng số, đúng vị trí</span>
-            </div>
-            <div class="rule-item">
-              <span class="rule-tile partial">7</span>
-              <span>Đúng số, sai vị trí</span>
-            </div>
-            <div class="rule-item">
-              <span class="rule-tile wrong">1</span>
-              <span>Không có số này</span>
-            </div>
-            <p class="rules-note">2 người chơi (4 lượt) • 30s/lượt • Kết quả tính ở CUỐI LƯỢT (Đoán trúng cùng lượt =
-              HÒA)</p>
-          </div>
-
-          <div class="rules-list hidden" id="rules-highlow">
-            <div class="rule-item">
-              <span class="rule-badge higher"><i class="fa-solid fa-arrow-up"></i> Lớn hơn</span>
-              <span>Số bí mật lớn hơn số bạn nhập</span>
-            </div>
-            <div class="rule-item">
-              <span class="rule-badge lower"><i class="fa-solid fa-arrow-down"></i> Nhỏ hơn</span>
-              <span>Số bí mật nhỏ hơn số bạn nhập</span>
-            </div>
-            <div class="rule-item">
-              <span class="rule-badge equal"><i class="fa-solid fa-check"></i> Chính xác</span>
-              <span>Đoán trúng mật mã!</span>
-            </div>
-            <p class="rules-note">2 người chơi (15 lượt) • 30s/lượt • Kết quả tính ở CUỐI LƯỢT (Đoán trúng cùng lượt =
-              HÒA)</p>
-          </div>
-
-          <div class="rules-list hidden" id="rules-perm5">
-            <div class="rule-item">
-              <span class="rule-badge perm-range"><i class="fa-solid fa-ban"></i> Chỉ dùng 1 - 5</span>
-              <span>Chặn hoàn toàn các số 0, 6, 7, 8, 9</span>
-            </div>
-            <div class="rule-item">
-              <span class="rule-badge perm-correct"><i class="fa-solid fa-bullseye"></i> X Correct</span>
-              <span>Số vị trí trùng khớp chính xác với Target</span>
-            </div>
-            <div class="rule-item">
-              <span class="rule-badge equal"><i class="fa-solid fa-check"></i> 5 Correct</span>
-              <span>Người ĐẦU TIÊN đoán đúng 5 Correct là THẮNG NGAY!</span>
-            </div>
-            <p class="rules-note">2 - 4 người dùng CHUNG 1 bảng đoán • 30s/lượt • Ai đoán đúng trước là THẮNG</p>
-          </div>
-        </div>
+  <a class="skip-link" href="#app">Đến nội dung chính</a>
+  <header class="site-header">
+    <div class="page-width header-inner">
+      <span class="brand" translate="no"><img class="brand-logo" src="/brand/codecracker-logo.png" alt="Code Cracker" width="720" height="240" fetchpriority="high"></span>
+      <div class="header-actions">
+        <a id="help-link" class="help-link" href="#rules"><svg class="icon" aria-hidden="true" focusable="false"  viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M9.5 9a2.5 2.5 0 0 1 5 0c0 1.7-2.5 2-2.5 3.8m0 3.2v.1"/></svg><span>Cách chơi</span></a>
+        <span class="connection" id="connection-state" data-state="waiting" role="status">Đang kết nối…</span>
       </div>
     </div>
+  </header>
+  <main id="app" class="page-width" tabindex="-1">
+    <p id="session-notice" class="session-notice" role="status"></p>
 
-    <!-- LOBBY -->
-    <div id="lobby-screen" class="screen">
+    <section id="menu-screen" class="screen active" aria-labelledby="menu-title">
+      <div class="hero">
+        <div class="hero-copy">
+          <h1 id="menu-title" tabindex="-1">Mở khóa<br>mật mã<span class="title-period">.</span></h1>
+          <p>Mỗi lần đoán cho bạn một manh mối. Tìm ra mật mã một mình hoặc thách đấu bạn bè.</p>
+        </div>
+        <figure class="example" aria-labelledby="example-heading">
+          <figcaption class="example-heading" id="example-heading"><svg class="icon" aria-hidden="true" focusable="false"  viewBox="0 0 24 24" fill="none" stroke="#bceccb" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect stroke="#bceccb" x="5" y="10" width="14" height="11" rx="2"/><path stroke="#bceccb" d="M8 10V7a4 4 0 1 1 8 0v3m-4 4v3"/></svg> Ví dụ một ván</figcaption>
+          <div id="preview-wordle" class="example-grid" aria-hidden="true">
+            <div class="example-row"><span class="example-key partial">2</span><span class="example-key partial">4</span><span class="example-key wrong">6</span><span class="example-key wrong">8</span></div>
+            <div class="example-row"><span class="example-key correct">7</span><span class="example-key correct">0</span><span class="example-key partial">4</span><span class="example-key partial">2</span></div>
+            <div class="example-row"><span class="example-key correct">7</span><span class="example-key correct">0</span><span class="example-key correct">2</span><span class="example-key correct">4</span></div>
+          </div>
+          <div id="preview-highlow" class="example-grid hidden" aria-hidden="true">
+            <div class="example-row"><span class="example-key">5</span><span class="example-key">0</span><span class="example-key">0</span><span class="example-key">0</span><span class="example-hint">Lớn hơn</span></div>
+            <div class="example-row"><span class="example-key">7</span><span class="example-key">5</span><span class="example-key">0</span><span class="example-key">0</span><span class="example-hint">Nhỏ hơn</span></div>
+            <div class="example-row"><span class="example-key correct">7</span><span class="example-key correct">0</span><span class="example-key correct">2</span><span class="example-key correct">4</span><span class="example-hint correct">Chính xác</span></div>
+          </div>
+          <div id="preview-perm5" class="example-grid hidden" aria-hidden="true">
+            <div class="example-row"><span class="example-key">1</span><span class="example-key">2</span><span class="example-key">3</span><span class="example-key">4</span><span class="example-key">5</span><span class="example-hint">0 đúng</span></div>
+            <div class="example-row"><span class="example-key">3</span><span class="example-key">1</span><span class="example-key">2</span><span class="example-key">4</span><span class="example-key">5</span><span class="example-hint">2 đúng</span></div>
+            <div class="example-row"><span class="example-key correct">3</span><span class="example-key correct">1</span><span class="example-key correct">5</span><span class="example-key correct">2</span><span class="example-key correct">4</span><span class="example-hint correct">5 đúng</span></div>
+          </div>
+          <p id="preview-summary" class="visually-hidden" role="status">Ví dụ Decoder 4D, mật mã 7024 được giải ở lượt thứ ba.</p>
+          <span class="example-caption" aria-hidden="true"><svg class="icon" aria-hidden="true" focusable="false"  viewBox="0 0 24 24" fill="none" stroke="#bceccb" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path stroke="#bceccb" d="m5 12 5 5L20 7"/></svg> Giải mã thành công</span>
+        </figure>
+      </div>
+      <div class="setup">
+        <section class="mode-panel" aria-labelledby="choose-title">
+          <label class="nickname-field" for="nickname">Tên hiển thị<input id="nickname" name="nickname" type="text" maxlength="20" autocomplete="username" placeholder="VD: Minh…" aria-label="Tên hiển thị, tối đa 20 ký tự" aria-describedby="nickname-error"></label>
+          <p id="nickname-error" class="error-msg" role="status"></p>
+          <h2 id="choose-title">Chọn chế độ</h2>
+          <div class="mode-selector" role="group" aria-labelledby="choose-title">
+            <button type="button" class="submode-btn active" data-mode="wordle" aria-pressed="true">
+              <span class="mode-icon"><svg class="icon" aria-hidden="true" focusable="false"  viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1.4"/><rect x="14" y="3" width="7" height="7" rx="1.4"/><rect x="3" y="14" width="7" height="7" rx="1.4"/><rect x="14" y="14" width="7" height="7" rx="1.4"/></svg></span>
+              <span class="mode-title" translate="no">Decoder 4D</span>
+              <span class="mode-desc">Đúng số, đúng chỗ?</span>
+            </button>
+            <button type="button" class="submode-btn" data-mode="highlow" aria-pressed="false">
+              <span class="mode-icon"><svg class="icon" aria-hidden="true" focusable="false"  viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m3 9 4-4 4 4M7 5v14m6-4 4 4 4-4m-4 4V5"/></svg></span>
+              <span class="mode-title" translate="no">HighLow Clash</span>
+              <span class="mode-desc">Lớn hơn hay nhỏ hơn?</span>
+            </button>
+            <button type="button" class="submode-btn" data-mode="perm5" aria-pressed="false">
+              <span class="mode-icon"><svg class="icon" aria-hidden="true" focusable="false"  viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h3c4 0 6 12 10 12h5m-4-4 4 4-4 4M3 18h3c1.6 0 2.8-2 4-4m4-4c1-2 2-4 4-4h3m-4-4 4 4-4 4"/></svg></span>
+              <span class="mode-title" translate="no">PermuRush</span>
+              <span class="mode-desc">Xếp đúng 5 chữ số</span>
+            </button>
+          </div>
+          <div class="play-actions">
+            <button type="button" id="btn-1p" class="btn btn-primary"><svg class="icon" aria-hidden="true" focusable="false"  viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle stroke="#ffffff" cx="12" cy="7.5" r="3.5"/><path stroke="#ffffff" d="M5 21v-2a4 4 0 0 1 4-4h6a4 4 0 0 1 4 4v2"/></svg> Chơi đơn <svg class="icon" aria-hidden="true" focusable="false"  viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path stroke="#ffffff" d="M3 12h18m-7-7 7 7-7 7"/></svg></button>
+            <button type="button" id="btn-2p" class="btn btn-outline"><svg class="icon" aria-hidden="true" focusable="false"  viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="9" cy="7.5" r="3.5"/><path d="M2.5 21v-2a4 4 0 0 1 4-4h5a4 4 0 0 1 4 4v2m1-17a3.5 3.5 0 0 1 0 7m2 4a4 4 0 0 1 3 4v2"/></svg> Đối kháng</button>
+          </div>
+        </section>
+        <section class="rules-panel" id="rules" tabindex="-1" aria-labelledby="rules-title">
+          <h2 id="rules-title">Cách chơi</h2>
+          <div id="rules-wordle" class="rules-list">
+            <ul>
+              <li><span class="rule-mark correct" aria-hidden="true"><svg class="icon" aria-hidden="true" focusable="false"  viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m5 12 5 5L20 7"/></svg></span>Đúng số, đúng vị trí</li>
+              <li><span class="rule-mark partial" aria-hidden="true"><svg class="icon" aria-hidden="true" focusable="false"  viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m3 9 4-4 4 4M7 5v14m6-4 4 4 4-4m-4 4V5"/></svg></span>Đúng số, sai vị trí</li>
+              <li><span class="rule-mark wrong" aria-hidden="true"><span class="mark-dash"></span></span>Không khớp hoặc đã tính ở ô khác</li>
+            </ul>
+            <p class="rules-note">Chơi đơn 4 lượt. Đối kháng 2 người, tối đa 4 vòng. Cùng đoán đúng một vòng thì hòa.</p>
+          </div>
+          <div id="rules-highlow" class="rules-list hidden">
+            <p>Gợi ý cho biết mật mã lớn hơn hay nhỏ hơn số bạn đoán.</p>
+            <p class="rules-note">Chơi đơn 15 lượt. Đối kháng 2 người, tối đa 15 vòng. Cùng đoán đúng một vòng thì hòa.</p>
+          </div>
+          <div id="rules-perm5" class="rules-list hidden">
+            <p>Dùng các số từ 1 đến 5, mỗi số một lần. Gợi ý đếm số vị trí đúng. Người đoán đúng cả 5 trước sẽ thắng.</p>
+            <p class="rules-note">Chơi đơn 99 lượt. Ghép ngẫu nhiên 2–4 người hoặc tạo phòng riêng 2–4 người.</p>
+          </div>
+          <p class="rules-timing">Đối kháng có 30 giây mỗi lượt.</p>
+        </section>
+      </div>
+    </section>
+
+    <section id="lobby-screen" class="screen flow-screen" aria-labelledby="lobby-title">
+      <button type="button" class="link-back" id="btn-back-lobby"><svg class="icon" aria-hidden="true" focusable="false"  viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m10 5-7 7 7 7M3 12h18"/></svg> Quay lại</button>
       <div class="panel">
-        <button class="link-back" id="btn-back-lobby"><i class="fa-solid fa-arrow-left"></i> Quay lại</button>
-        <h2><i class="fa-solid fa-users"></i> Đối kháng Online</h2>
-        <p class="panel-desc">Tạo phòng hoặc ghép ngẫu nhiên</p>
-
+        <h2 id="lobby-title" tabindex="-1">Đối kháng</h2>
         <div id="lobby-options">
-          <p class="room-submode-tag" id="lobby-selected-mode-tag" style="margin-bottom: 1.2rem;"></p>
-
-          <button id="btn-random-match" class="btn btn-primary btn-full" style="margin-bottom: 8px;"><i
-              class="fa-solid fa-bolt"></i> Ghép ngẫu nhiên</button>
-          <button id="btn-create-room" class="btn btn-outline btn-full"><i class="fa-solid fa-plus"></i> Tạo phòng thủ
-            công</button>
-
-          <div class="or-divider"><span>hoặc nhập mã phòng</span></div>
-          <div class="join-row">
-            <input type="text" id="input-room-code" class="input-code" placeholder="Mã phòng" maxlength="5"
-              autocomplete="off" spellcheck="false">
-            <button id="btn-join-room" class="btn btn-primary"><i class="fa-solid fa-right-to-bracket"></i> Vào</button>
+          <p class="panel-desc" id="lobby-selected-mode-tag"></p>
+          <div class="lobby-actions">
+            <button type="button" id="btn-random-match" class="btn btn-primary"><svg class="icon" aria-hidden="true" focusable="false"  viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path stroke="#ffffff" d="m13 2-9 12h7l-1 8 10-12h-7l1-8Z"/></svg> Ghép ngẫu nhiên</button>
+            <button type="button" id="btn-create-room" class="btn btn-outline"><svg class="icon" aria-hidden="true" focusable="false"  viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14M5 12h14"/></svg> Tạo phòng riêng</button>
           </div>
+          <form id="join-form" class="join-form">
+            <label for="input-room-code">Mã phòng của bạn bè</label>
+            <div class="join-row">
+              <input type="text" id="input-room-code" name="room-code" class="input-code" placeholder="VD: A7K2Q…" maxlength="5" autocomplete="off" autocapitalize="characters" spellcheck="false" enterkeyhint="go" aria-describedby="lobby-error">
+              <button type="submit" id="btn-join-room" class="btn btn-primary">Vào phòng <svg class="icon" aria-hidden="true" focusable="false"  viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path stroke="#ffffff" d="M3 12h18m-7-7 7 7-7 7"/></svg></button>
+            </div>
+          </form>
         </div>
-
-        <div id="matchmaking-info" class="hidden">
-          <p class="room-submode-tag" id="matchmaking-submode-display"></p>
-          <p class="waiting" style="margin-bottom: 1.2rem;"><span class="dot-pulse"></span> Đang tìm đối thủ...</p>
-          <button id="btn-cancel-match" class="btn btn-outline btn-full"><i class="fa-solid fa-xmark"></i> Hủy tìm
-            trận</button>
-        </div>
-
         <div id="room-info" class="hidden">
-          <p class="room-label">Mã phòng</p>
-          <div class="room-code" id="room-code-display"></div>
-          <p class="room-submode-tag" id="room-submode-display"></p>
-
-          <div class="players-list-box" id="players-list-box">
-            <!-- Dynamic player list rendering -->
+          <p class="panel-desc" id="room-submode-display"></p>
+          <div class="room-ticket">
+            <p>Mã phòng</p>
+            <p class="room-code" id="room-code-display" translate="no"></p>
+            <div class="invite-actions">
+              <button type="button" id="btn-copy-code" class="btn btn-outline">Sao chép mã</button>
+              <button type="button" id="btn-copy-invite" class="btn btn-outline">Sao chép link mời</button>
+            </div>
+            <label id="invite-fallback" class="hidden" for="invite-value">Sao chép thủ công
+              <input id="invite-value" class="input-code" type="text" readonly>
+            </label>
+            <p id="invite-status" role="status"></p>
           </div>
-
-          <div id="host-controls" class="hidden" style="margin-top: 1rem;">
-            <button id="btn-start-host" class="btn btn-primary btn-full"><i class="fa-solid fa-rocket"></i> Bắt đầu game
-              (Chủ phòng)</button>
-          </div>
-          <p class="waiting" id="waiting-host-start" style="margin-top: 0.8rem;"><span class="dot-pulse"></span> Chờ chủ
-            phòng bắt đầu...</p>
+          <ul id="players-list-box" class="players-list-box" aria-label="Người trong phòng"></ul>
+          <label id="room-mode-field" class="hidden" for="room-mode">Chế độ trong phòng<select id="room-mode"><option value="wordle">Decoder 4D · 2 người</option><option value="highlow">HighLow Clash · 2 người</option><option value="perm5">PermuRush · 2–4 người</option></select></label>
+          <div id="host-controls" class="hidden"><button type="button" id="btn-start-host" class="btn btn-primary">Bắt đầu</button></div>
+          <p class="waiting" id="waiting-host-start" role="status">Đang chờ chủ phòng bắt đầu…</p>
+          <p class="waiting hidden" id="lobby-notice" role="status"></p>
         </div>
-        <p id="lobby-error" class="error-msg hidden"></p>
+        <p id="lobby-error" class="error-msg" role="status"></p>
       </div>
-    </div>
+    </section>
 
-    <!-- SECRET -->
-    <div id="secret-screen" class="screen">
+    <section id="secret-screen" class="screen flow-screen" aria-labelledby="secret-title">
+      <button type="button" class="link-back" id="btn-back-secret"><svg class="icon" aria-hidden="true" focusable="false"  viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m10 5-7 7 7 7M3 12h18"/></svg> Thoát</button>
       <div class="panel">
-        <h2><i class="fa-solid fa-lock"></i> Đặt mật mã</h2>
-        <p class="panel-desc">Chọn 4 chữ số cho đối thủ đoán</p>
-        <div class="digit-input-container" id="secret-inputs">
-          <input type="text" class="hidden-real-input" maxlength="4" inputmode="numeric" pattern="\d*"
-            autocomplete="off" spellcheck="false">
-          <div class="digit-display-tiles">
-            <div class="digit-display-tile" data-index="0"></div>
-            <div class="digit-display-tile" data-index="1"></div>
-            <div class="digit-display-tile" data-index="2"></div>
-            <div class="digit-display-tile" data-index="3"></div>
-            <div class="digit-display-tile hidden" data-index="4"></div>
-          </div>
-        </div>
-        <button id="btn-set-secret" class="btn btn-primary btn-full"><i class="fa-solid fa-check"></i> Xác nhận</button>
-        <div id="waiting-secret" class="hidden">
-          <p class="waiting"><span class="dot-pulse"></span> Đang chờ đối thủ chọn số</p>
-        </div>
-        <p id="secret-error" class="error-msg hidden"></p>
-      </div>
-    </div>
-
-    <!-- GAME -->
-    <div id="game-screen" class="screen">
-      <header class="game-bar">
-        <button class="link-back" id="btn-back-game"><i class="fa-solid fa-arrow-left"></i> Thoát</button>
-        <div class="game-tags">
-          <span id="timer-label" class="tag tag-timer hidden"><i class="fa-solid fa-stopwatch"></i> <span
-              id="timer-sec">30</span>s</span>
-          <span id="submode-label" class="tag tag-mode"></span>
-          <span id="mode-label" class="tag"></span>
-          <span id="round-label" class="tag tag-alt"></span>
-        </div>
-      </header>
-
-      <div id="game-content">
-        <!-- 1P Board or Shared Permutation 5 Board -->
-        <div id="board-1p" class="board-wrap hidden">
-          <div class="board-section">
-            <div class="guess-grid" id="grid-1p"></div>
-          </div>
-        </div>
-
-        <!-- Multi-player Separate Columns Board (Wordle / HighLow - 2 Players) -->
-        <div id="board-multi" class="board-wrap hidden">
-          <div class="multi-grid-container" id="multi-grid-container">
-            <!-- Dynamic 2-player grid columns -->
-          </div>
-        </div>
-      </div>
-
-      <div id="input-area">
-        <div id="turn-timer-banner" class="turn-timer-banner hidden">
-          <i class="fa-solid fa-hourglass-half"></i> Thời gian lượt: <strong id="turn-timer-count">30</strong>s
-        </div>
-        <div id="turn-indicator" class="hidden">
-          <p class="waiting"><span class="dot-pulse"></span> <span id="turn-indicator-text">Chờ đối thủ đoán</span></p>
-        </div>
-        <div id="guess-form">
-          <div class="digit-input-container" id="guess-inputs">
-            <input type="text" class="hidden-real-input" maxlength="4" inputmode="numeric" pattern="\d*"
-              autocomplete="off" spellcheck="false">
-            <div class="digit-display-tiles">
-              <div class="digit-display-tile" data-index="0"></div>
-              <div class="digit-display-tile" data-index="1"></div>
-              <div class="digit-display-tile" data-index="2"></div>
-              <div class="digit-display-tile" data-index="3"></div>
-              <div class="digit-display-tile hidden" data-index="4"></div>
+        <h2 id="secret-title" tabindex="-1">Đặt mật mã</h2>
+        <p class="panel-desc" id="secret-help">Chọn 4 chữ số để đối thủ đoán. Có thể lặp chữ số.</p>
+        <form id="secret-form">
+          <label for="secret-code">Mật mã của bạn</label>
+          <div class="digit-input-container" id="secret-inputs">
+            <input id="secret-code" name="secret-code" type="text" class="hidden-real-input" maxlength="4" inputmode="numeric" enterkeyhint="go" autocomplete="off" spellcheck="false" aria-describedby="secret-help secret-error">
+            <div class="digit-display-tiles" aria-hidden="true">
+                <span class="digit-display-tile" data-index="0"></span>
+                <span class="digit-display-tile" data-index="1"></span>
+                <span class="digit-display-tile" data-index="2"></span>
+                <span class="digit-display-tile" data-index="3"></span>
             </div>
           </div>
-          <button id="btn-guess" class="btn btn-primary"><i class="fa-solid fa-paper-plane"></i> Đoán</button>
-        </div>
-        <p id="guess-error" class="error-msg hidden"></p>
+          <p id="secret-error" class="error-msg" role="status"></p>
+          <button type="submit" id="btn-set-secret" class="btn btn-primary" data-pending-label="Đang xác nhận…" data-ready-label="Xác nhận mật mã"><span class="button-label">Xác nhận mật mã</span> <svg class="icon" aria-hidden="true" focusable="false"  viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path stroke="#ffffff" d="m5 12 5 5L20 7"/></svg></button>
+        </form>
+        <div id="waiting-secret" class="hidden waiting" tabindex="-1" role="status">Đang chờ đối thủ đặt mật mã…</div>
       </div>
-    </div>
+    </section>
 
-    <!-- RESULT -->
-    <div id="result-screen" class="screen">
+    <section id="game-screen" class="screen" aria-labelledby="submode-label">
+      <button type="button" class="link-back" id="btn-back-game"><svg class="icon" aria-hidden="true" focusable="false"  viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m10 5-7 7 7 7M3 12h18"/></svg> Thoát</button>
+      <header class="game-heading">
+        <div>
+          <h2 id="submode-label" tabindex="-1" translate="no"></h2>
+          <div class="game-meta"><span id="mode-label"></span><span id="round-label"></span><span id="turn-status" class="turn-status hidden" role="status">Đến lượt bạn</span></div>
+        </div>
+        <div class="timer hidden" id="timer-label" role="timer" aria-label="Thời gian còn lại"><svg class="icon" aria-hidden="true" focusable="false"  viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="13" r="8"/><path d="M12 9v4l2.5 2M10 2h4"/></svg> <span id="timer-sec">30</span><span>giây</span></div>
+      </header>
+      <ul id="turn-roster" class="turn-roster hidden" aria-label="Thứ tự lượt PermuRush"></ul>
+      <div class="game-layout">
+        <section id="game-content" class="board-panel" aria-labelledby="board-heading">
+          <h3 id="board-heading">Bảng đoán</h3>
+          <div id="game-history" role="region" aria-label="Lịch sử dự đoán">
+            <p id="game-clue-help" class="board-help"></p>
+            <div id="board-1p" class="board-wrap hidden">
+              <div class="guess-grid" id="grid-1p" tabindex="0" role="log" aria-label="Lịch sử dự đoán"></div>
+            </div>
+            <div id="board-multi" class="board-wrap hidden">
+              <div class="multi-grid-container" id="multi-grid-container"></div>
+            </div>
+          </div>
+        </section>
+        <section id="input-area" class="composer" aria-labelledby="guess-heading">
+          <h3 id="guess-heading">Dự đoán mật mã</h3>
+          <div id="turn-indicator" class="hidden waiting" role="status" tabindex="-1"><span id="turn-indicator-text">Đang chờ đối thủ đoán…</span></div>
+          <form id="guess-form">
+            <label for="guess-code" id="guess-instruction">Nhập 4 chữ số</label>
+            <div class="digit-input-container" id="guess-inputs">
+              <input id="guess-code" name="guess-code" type="text" class="hidden-real-input" maxlength="4" inputmode="numeric" enterkeyhint="go" autocomplete="off" spellcheck="false" aria-describedby="guess-error">
+              <div class="digit-display-tiles" aria-hidden="true">
+                <span class="digit-display-tile" data-index="0"></span>
+                <span class="digit-display-tile" data-index="1"></span>
+                <span class="digit-display-tile" data-index="2"></span>
+                <span class="digit-display-tile" data-index="3"></span>
+                <span class="digit-display-tile hidden" data-index="4"></span>
+              </div>
+            </div>
+            <button type="submit" id="btn-guess" class="btn btn-primary" data-pending-label="Đang gửi…" data-ready-label="Gửi dự đoán"><span class="button-label">Gửi dự đoán</span> <svg class="icon" aria-hidden="true" focusable="false"  viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path stroke="#ffffff" d="M3 12h18m-7-7 7 7-7 7"/></svg></button>
+          </form>
+          <p id="guess-error" class="error-msg" role="status"></p>
+        </section>
+      </div>
+    </section>
+
+    <section id="result-screen" class="screen flow-screen" aria-labelledby="result-title">
       <div class="panel result-panel">
-        <div id="result-icon" class="result-emoji"></div>
-        <h2 id="result-title"></h2>
+        <div id="result-icon" class="result-emoji" aria-hidden="true"><svg class="icon hidden" aria-hidden="true" focusable="false" data-result-icon="win" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M8 3h8v7a4 4 0 0 1-8 0V3Zm0 2H4v2a4 4 0 0 0 4 4m8-6h4v2a4 4 0 0 1-4 4m-4 3v5m-4 2h8"/></svg><svg class="icon hidden" aria-hidden="true" focusable="false" data-result-icon="lose" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5 22V4m0 1c6-5 9 4 15-1v11c-6 5-9-4-15 1"/></svg><svg class="icon hidden" aria-hidden="true" focusable="false" data-result-icon="draw" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 9h16M4 15h16"/></svg><svg class="icon hidden" aria-hidden="true" focusable="false" data-result-icon="both-lose" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="13" r="8"/><path d="M12 9v4l2.5 2M10 2h4"/></svg></div>
+        <h2 id="result-title" tabindex="-1"></h2>
         <p id="result-message" class="panel-desc"></p>
         <div id="result-secrets" class="secrets-box"></div>
-        <button id="btn-play-again" class="btn btn-primary btn-full"><i class="fa-solid fa-rotate-right"></i> Chơi
-          lại</button>
+        <ul id="session-scores" class="hidden players-list-box" aria-label="Số ván thắng trong phiên"></ul>
+        <p id="result-error" class="error-msg" role="status"></p>
+        <button type="button" id="btn-rematch" class="btn btn-primary hidden">Về sảnh cùng phòng</button>
+        <button type="button" id="btn-play-again" class="btn btn-primary">Về menu <svg class="icon" aria-hidden="true" focusable="false"  viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path stroke="#ffffff" d="M3 12h18m-7-7 7 7-7 7"/></svg></button>
       </div>
-    </div>
-
-  </div>
-
-  <script src="/socket.io/socket.io.js"></script>
-  <script src="script.js"></script>
+    </section>
+  </main>
 </body>
-
 </html>

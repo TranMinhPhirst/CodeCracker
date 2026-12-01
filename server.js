@@ -2,29 +2,7 @@ const express = require('express');
 const http = require('http');
 const { Server } = require('socket.io');
 const path = require('path');
-
-const app = express();
-const server = http.createServer(app);
-const io = new Server(server);
-
-app.use(express.static(path.join(__dirname, 'public')));
-
-// --- Game State ---
-const spGames = new Map();   // socketId -> { secret, attempts, max, subMode }
-const rooms = new Map();     // roomId -> roomState
-const playerRoom = new Map();     // socketId -> roomId
-
-const matchQueues = {
-  wordle: [],
-  highlow: [],
-  perm5: []
-};
-
-function removeFromQueue(socketId) {
-  for (const m in matchQueues) {
-    matchQueues[m] = matchQueues[m].filter(id => id !== socketId);
-  }
-}
+const { randomBytes, randomUUID } = require('node:crypto');
 
 function genRoomId() {
   const c = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
@@ -85,593 +63,665 @@ function evaluatePermutation(guess, secret) {
   return { correct, won: correct === 5 };
 }
 
-function getTurnDuration(subMode) {
-  return 30;
+const DEFAULT_PLAYER_NAMES = ['Cáo', 'Gấu', 'Mèo', 'Cú'];
+
+const MODES = {
+  wordle: { soloMax: 4, roomMax: 4, capacity: 2, generate: genSecret },
+  highlow: { soloMax: 15, roomMax: 15, capacity: 2, generate: genSecret },
+  perm5: { soloMax: 99, roomMax: null, capacity: 4, generate: genPermutation5 }
+};
+
+function getMode(payload) {
+  const subMode = payload?.subMode;
+  return typeof subMode === 'string' && Object.hasOwn(MODES, subMode) ? subMode : 'wordle';
 }
 
-function clearTurnTimer(room) {
-  if (room && room.turnTimer) {
+function isFourDigits(value) {
+  return typeof value === 'string' && /^\d{4}$/.test(value);
+}
+
+function isGuessValid(guess, subMode) {
+  return subMode === 'perm5' ? isPermutationValid(guess) : isFourDigits(guess);
+}
+
+function scoreGuess(guess, secret, subMode) {
+  if (subMode === 'perm5') {
+    const { correct, won } = evaluatePermutation(guess, secret);
+    return { result: correct, won };
+  }
+  if (subMode === 'highlow') {
+    const result = evaluateHighLow(guess, secret);
+    return { result, won: result === 'equal' };
+  }
+  const result = evaluate(guess, secret);
+  return { result, won: result.every(score => score === 2) };
+}
+
+function createGameServer({
+  turnMs = 30000,
+  roomIdleMs = 15 * 60 * 1000,
+  reconnectMs = 30000,
+  maxConnectionsPerIp = 50,
+  maxRooms = 1000,
+  maxSessions = 10000,
+  rateLimitMax = 150,
+  rateLimitWindowMs = 5000
+} = {}) {
+  const app = express();
+  app.disable('x-powered-by');
+  app.set('trust proxy', process.env.TRUST_PROXY ?? 1);
+  app.use((req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('X-Frame-Options', 'DENY');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+    res.setHeader(
+      'Content-Security-Policy',
+      "default-src 'self'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data:; connect-src 'self' ws: wss:; base-uri 'self'; form-action 'self'; frame-ancestors 'none'"
+    );
+    next();
+  });
+
+  const server = http.createServer(app);
+  const corsOrigins = process.env.CORS_ORIGIN
+    ? process.env.CORS_ORIGIN.split(',').map(origin => origin.trim()).filter(Boolean)
+    : null;
+  const io = new Server(server, {
+    maxHttpBufferSize: 16 * 1024,
+    ...(corsOrigins ? { cors: { origin: corsOrigins, credentials: true } } : {})
+  });
+  const soloGames = new Map();
+  const sessions = new Map();
+  const playersById = new Map();
+  const rooms = new Map();
+  const playerRoom = new Map();
+  const connectionsByIp = new Map();
+
+  app.get('/health', (req, res) => {
+    res.json({ ok: true, rooms: rooms.size, sessions: sessions.size, uptime: Math.floor(process.uptime()) });
+  });
+  app.use(express.static(path.join(__dirname, 'public')));
+
+  function deleteRoom(room) {
     clearTimeout(room.turnTimer);
-    room.turnTimer = null;
-  }
-}
-
-function startTurnTimer(room) {
-  clearTurnTimer(room);
-  if (!room || room.phase !== 'playing') return;
-
-  const duration = getTurnDuration(room.subMode);
-  room.turnDuration = duration;
-  room.turnStartTime = Date.now();
-
-  room.turnTimer = setTimeout(() => {
-    handleTurnTimeout(room.id);
-  }, duration * 1000);
-}
-
-function handleTurnTimeout(roomId) {
-  const room = rooms.get(roomId);
-  if (!room || room.phase !== 'playing') return;
-
-  const currentP = room.players[room.turn];
-  if (!currentP) return;
-
-  const isPerm = room.subMode === 'perm5';
-  const duration = getTurnDuration(room.subMode);
-
-  io.to(roomId).emit('turn-timeout-notice', {
-    playerNumber: currentP.number,
-    message: `Người chơi ${currentP.number} đã hết ${duration}s lượt!`
-  });
-
-  if (isPerm) {
-    room.turn = (room.turn + 1) % room.players.length;
-    if (room.turn === 0) room.round++;
-    const nextP = room.players[room.turn];
-    io.to(roomId).emit('turn-update', {
-      currentTurn: nextP.number,
-      round: room.round,
-      turnDuration: duration
-    });
-    startTurnTimer(room);
-    return;
+    clearTimeout(room.idleTimer);
+    for (const player of room.players) {
+      playerRoom.delete(player.id);
+      player.leave(room.id);
+    }
+    rooms.delete(room.id);
   }
 
-  const p0 = room.players[0];
-  const p1 = room.players[1];
-
-  if (room.turn === 0) {
-    room.turn = 1;
-    io.to(roomId).emit('turn-update', {
-      currentTurn: p1.number,
-      round: room.round,
-      turnDuration: duration
-    });
-    startTurnTimer(room);
-  } else {
-    const p0Won = !!room.wonFlags[p0.id];
-    const p1Won = !!room.wonFlags[p1.id];
-
-    if (p0Won || p1Won) {
-      room.phase = 'finished';
-      clearTurnTimer(room);
-      const secrets = {
-        player1: room.secrets[p0.id],
-        player2: room.secrets[p1.id]
-      };
-
-      let outcomeType = 'win';
-      let winnerNum = null;
-      if (p0Won && p1Won) {
-        outcomeType = 'draw';
-      } else if (p0Won) {
-        winnerNum = 1;
-      } else {
-        winnerNum = 2;
-      }
-
-      room.players.forEach(p => {
-        let userRes = 'lose';
-        if (outcomeType === 'draw') userRes = 'draw';
-        else if (p.number === winnerNum) userRes = 'win';
-
-        io.to(p.id).emit('game-over-2p', {
-          result: userRes,
-          winnerNumber: winnerNum,
-          secrets,
-          subMode: room.subMode
-        });
-      });
-
-      setTimeout(() => deleteRoom(roomId), 60000);
-      return;
-    }
-
-    if (room.round >= room.max) {
-      room.phase = 'finished';
-      clearTurnTimer(room);
-      const secrets = {
-        player1: room.secrets[p0.id],
-        player2: room.secrets[p1.id]
-      };
-      io.to(roomId).emit('game-over-2p', { result: 'both-lose', secrets, subMode: room.subMode });
-      setTimeout(() => deleteRoom(roomId), 60000);
-      return;
-    }
-
-    room.round++;
-    room.turn = 0;
-    io.to(roomId).emit('turn-update', {
-      currentTurn: p0.number,
-      round: room.round,
-      turnDuration: duration
-    });
-    startTurnTimer(room);
+  function touchRoom(room) {
+    clearTimeout(room.idleTimer);
+    room.idleTimer = setTimeout(() => {
+      io.to(room.id).emit('room-closed', { message: 'Phòng đã đóng do không có hoạt động.' });
+      deleteRoom(room);
+    }, roomIdleMs);
   }
-}
 
-// --- Helpers for room lifecycle & cleanup ---
-function reindexRoomPlayers(room) {
-  room.players.forEach((p, idx) => {
-    p.number = idx + 1;
-  });
-}
-
-function deleteRoom(rid) {
-  const room = rooms.get(rid);
-  if (room) {
-    clearTurnTimer(room);
-    room.players.forEach(p => {
-      playerRoom.delete(p.id);
-      const s = io.sockets.sockets.get(p.id);
-      if (s) s.leave(rid);
-    });
-    rooms.delete(rid);
-  }
-}
-
-function leaveCurrentRoom(socket) {
-  const rid = playerRoom.get(socket.id);
-  if (rid) {
-    const room = rooms.get(rid);
-    if (room) {
-      if (room.host === socket.id) {
-        // Host left -> Delete entire room and notify remaining players
-        io.to(rid).emit('host-left-room', { message: 'Chủ phòng đã thoát, phòng đã bị hủy!' });
-        deleteRoom(rid);
-      } else {
-        // Non-host player left
-        room.players = room.players.filter(p => p.id !== socket.id);
-        if (room.players.length === 0) {
-          deleteRoom(rid);
-        } else {
-          if (room.phase === 'playing' || room.phase === 'setting') {
-            io.to(rid).emit('opponent-disconnected');
-            deleteRoom(rid);
-          } else {
-            reindexRoomPlayers(room);
-            broadcastRoomUpdate(room);
-          }
-        }
-      }
-    }
-    playerRoom.delete(socket.id);
-  }
-}
-
-// Periodically clean up inactive rooms (>15 mins)
-setInterval(() => {
-  const now = Date.now();
-  for (const [rid, room] of rooms.entries()) {
-    if (room.createdAt && (now - room.createdAt > 15 * 60 * 1000)) {
-      io.to(rid).emit('error-msg', { message: 'Phòng đã tự động đóng do hết thời gian chờ!' });
-      deleteRoom(rid);
-    }
-  }
-}, 5 * 60 * 1000);
-
-// --- Helper to broadcast updated room info ---
-function broadcastRoomUpdate(room) {
-  const playerList = room.players.map(p => ({ number: p.number, isHost: p.id === room.host }));
-  const canStart = room.subMode === 'perm5'
-    ? (room.players.length >= 2 && room.players.length <= 4)
-    : (room.players.length === 2);
-
-  room.players.forEach(p => {
-    io.to(p.id).emit('room-updated', {
-      roomId: room.id,
-      subMode: room.subMode,
-      max: room.max,
-      playerNumber: p.number,
-      isHost: p.id === room.host,
-      players: playerList,
-      canStart
-    });
-  });
-}
-
-// --- Socket.IO ---
-io.on('connection', (socket) => {
-
-  // ========== 1P ==========
-  socket.on('start-1p', (payload) => {
-    removeFromQueue(socket.id);
-    leaveCurrentRoom(socket);
-
-    const subMode = payload && ['highlow', 'perm5'].includes(payload.subMode) ? payload.subMode : 'wordle';
-    let secret, max;
-    if (subMode === 'highlow') { secret = genSecret(); max = 15; }
-    else if (subMode === 'perm5') { secret = genPermutation5(); max = 99; }
-    else { secret = genSecret(); max = 4; }
-
-    spGames.set(socket.id, { secret, attempts: 0, max, subMode });
-    socket.emit('game-started-1p', { subMode, max });
-  });
-
-  socket.on('guess-1p', ({ guess }) => {
-    const g = spGames.get(socket.id);
-    if (!g) return;
-    const isPerm = g.subMode === 'perm5';
-    const isValid = isPerm ? isPermutationValid(guess) : /^\d{4}$/.test(guess);
-    if (!isValid) return;
-
-    g.attempts++;
-
-    let result, won;
-    if (g.subMode === 'highlow') {
-      result = evaluateHighLow(guess, g.secret);
-      won = (result === 'equal');
-    } else if (g.subMode === 'perm5') {
-      const evalRes = evaluatePermutation(guess, g.secret);
-      result = evalRes.correct;
-      won = evalRes.won;
-    } else {
-      result = evaluate(guess, g.secret);
-      won = result.every(r => r === 2);
-    }
-
-    const over = won || g.attempts >= g.max;
-    socket.emit('guess-result-1p', {
-      guess, result, won, gameOver: over,
-      attemptsUsed: g.attempts,
-      maxAttempts: g.max,
-      subMode: g.subMode,
-      secret: over ? g.secret : null
-    });
-    if (over) spGames.delete(socket.id);
-  });
-
-  // ========== 2P - 4P MULTI-PLAYER & ROOMS ==========
-  socket.on('find-random-match', (payload) => {
-    const subMode = payload && ['highlow', 'perm5'].includes(payload.subMode) ? payload.subMode : 'wordle';
-    removeFromQueue(socket.id);
-    leaveCurrentRoom(socket);
-
-    matchQueues[subMode] = matchQueues[subMode].filter(id => io.sockets.sockets.has(id));
-
-    if (matchQueues[subMode].length > 0) {
-      const oppId = matchQueues[subMode].shift();
-
-      let id; do { id = genRoomId(); } while (rooms.has(id));
-      const max = subMode === 'highlow' ? 15 : (subMode === 'perm5' ? 999 : 4);
-      const room = {
-        id, subMode, max, host: oppId,
-        players: [{ id: oppId, number: 1 }, { id: socket.id, number: 2 }],
-        secrets: {}, guesses: { [oppId]: [], [socket.id]: [] }, sharedGuesses: [],
-        turn: 0, round: 1, phase: subMode === 'perm5' ? 'playing' : 'setting', wonFlags: {},
-        createdAt: Date.now()
-      };
-      if (subMode === 'perm5') room.secret = genPermutation5();
-
-      rooms.set(id, room);
-      playerRoom.set(oppId, id);
-      playerRoom.set(socket.id, id);
-
-      const oppSocket = io.sockets.sockets.get(oppId);
-      if (oppSocket) oppSocket.join(id);
-      socket.join(id);
-
-      io.to(oppId).emit('your-info', { playerNumber: 1, subMode, max });
-      io.to(socket.id).emit('your-info', { playerNumber: 2, subMode, max });
-
-      if (subMode === 'perm5') {
-        const duration = getTurnDuration(subMode);
-        io.to(id).emit('game-started-2p', {
-          currentTurn: 1, round: 1, subMode, max,
-          playerCount: 2,
-          players: [{ number: 1 }, { number: 2 }],
-          turnDuration: duration
-        });
-        startTurnTimer(room);
-      } else {
-        io.to(id).emit('room-ready', { subMode, max });
-      }
-    } else {
-      matchQueues[subMode].push(socket.id);
-      socket.emit('searching-match');
-    }
-  });
-
-  socket.on('cancel-random-match', () => {
-    removeFromQueue(socket.id);
-    socket.emit('match-cancelled');
-  });
-
-  socket.on('leave-room', () => {
-    removeFromQueue(socket.id);
-    leaveCurrentRoom(socket);
-  });
-
-  socket.on('create-room', (payload) => {
-    removeFromQueue(socket.id);
-    leaveCurrentRoom(socket);
-
-    let id; do { id = genRoomId(); } while (rooms.has(id));
-    const subMode = payload && ['highlow', 'perm5'].includes(payload.subMode) ? payload.subMode : 'wordle';
-    const max = subMode === 'highlow' ? 15 : (subMode === 'perm5' ? 999 : 4);
-
+  function createRoom(host, subMode, isPublic = false) {
+    let id;
+    do { id = genRoomId(); } while (rooms.has(id));
     const room = {
-      id, subMode, max, host: socket.id,
-      players: [{ id: socket.id, number: 1 }],
-      secrets: {}, guesses: { [socket.id]: [] }, sharedGuesses: [],
-      turn: 0, round: 1, phase: 'waiting', wonFlags: {},
-      createdAt: Date.now()
+      id, host, subMode, isPublic, players: [], secrets: new Map(), winners: new Set(),
+      history: [], scores: new Map(), returned: new Set(), seats: new Map(), kicked: new Set(),
+      paused: false, turn: 0, round: 1, turnId: 0, phase: 'waiting'
     };
-    if (subMode === 'perm5') room.secret = genPermutation5();
-
     rooms.set(id, room);
-    playerRoom.set(socket.id, id);
-    socket.join(id);
+    addPlayer(room, host);
+    return room;
+  }
 
+  function addPlayer(room, socket) {
+    room.players.push(socket);
+    playerRoom.set(socket.id, room);
+    socket.join(room.id);
+    touchRoom(room);
+  }
+
+  function playerNumber(room, player) {
+    return room.seats.get(player?.id) ?? room.players.indexOf(player) + 1;
+  }
+
+  function displayName(room, player) {
+    return player.nickname || DEFAULT_PLAYER_NAMES[playerNumber(room, player) - 1];
+  }
+
+  function playersInfo(room) {
+    return room.players.map(player => ({
+      id: player.id, number: playerNumber(room, player), isHost: player === room.host, nickname: displayName(room, player),
+      wins: room.scores.get(player.id) ?? 0, connected: player.connected, returned: room.returned.has(player.id)
+    }));
+  }
+
+  function canStart(room) {
+    return room.phase === 'waiting' && room.players.length >= 2 &&
+      room.players.length <= MODES[room.subMode].capacity && room.players.every(player => player.connected);
+  }
+
+  function lobbyInfo(room, player) {
+    return {
+      roomId: room.id, phase: room.phase, subMode: room.subMode, isPublic: room.isPublic,
+      capacity: MODES[room.subMode].capacity, max: MODES[room.subMode].roomMax,
+      playerNumber: playerNumber(room, player), isHost: player === room.host,
+      players: playersInfo(room), canStart: canStart(room), notice: room.notice
+    };
+  }
+
+  function broadcastRoomUpdate(room) {
+    for (const player of room.players) {
+      if (room.phase === 'waiting' || room.returned.has(player.id)) {
+        player.emit('room-updated', lobbyInfo(room, player));
+      }
+    }
+  }
+
+  function reopenLobby(room) {
+    room.phase = 'waiting';
+    room.seats.clear();
+    room.returned.clear();
+  }
+
+  function updateResultsLobby(room) {
+    if (room.players.every(player => room.returned.has(player.id))) reopenLobby(room);
     broadcastRoomUpdate(room);
-  });
+  }
 
-  socket.on('change-room-submode', (payload) => {
-    const rid = playerRoom.get(socket.id);
-    const room = rid && rooms.get(rid);
-    if (!room || room.host !== socket.id || room.phase !== 'waiting') return;
+  function leaveCurrentRoom(socket) {
+    const room = playerRoom.get(socket.id);
+    if (!room) return;
 
-    const subMode = payload && ['highlow', 'perm5'].includes(payload.subMode) ? payload.subMode : 'wordle';
-    room.subMode = subMode;
-    room.max = subMode === 'highlow' ? 15 : (subMode === 'perm5' ? 999 : 4);
-    if (subMode === 'perm5') room.secret = genPermutation5();
-    else delete room.secret;
+    const index = room.players.indexOf(socket);
+    playerRoom.delete(socket.id);
+    socket.leave(room.id);
+    room.players.splice(index, 1);
+    room.returned.delete(socket.id);
+    const wasHost = socket === room.host;
 
-    broadcastRoomUpdate(room);
-  });
+    if (!room.players.length) return deleteRoom(room);
+    if (wasHost) room.host = room.players.find(player => player.connected) ?? room.players[0];
 
-  socket.on('join-room', ({ roomId }) => {
-    removeFromQueue(socket.id);
+    if (room.phase === 'waiting') {
+      touchRoom(room);
+      return broadcastRoomUpdate(room);
+    }
+    if (room.phase === 'finished') {
+      touchRoom(room);
+      return updateResultsLobby(room);
+    }
+    if (room.subMode !== 'perm5') {
+      if (wasHost) io.to(room.id).emit('host-left-room', { message: 'Chủ phòng đã thoát. Phòng đã đóng.' });
+      else io.to(room.id).emit('opponent-disconnected');
+      return deleteRoom(room);
+    }
+
+    touchRoom(room);
+    if (room.players.length < 2) {
+      clearTimeout(room.turnTimer);
+      reopenLobby(room);
+      room.notice = 'Ván đã dừng vì chỉ còn một người. Mời thêm bạn để chơi tiếp.';
+      return broadcastRoomUpdate(room);
+    }
+
+    if (index < room.turn) {
+      room.turn--;
+    } else if (index === room.turn) {
+      if (room.turn === room.players.length) {
+        room.turn = 0;
+        room.round++;
+      }
+      room.paused = false;
+      startTurn(room);
+    }
+    updatePresence(room, { playerNumber: playerNumber(room, socket), nickname: displayName(room, socket) });
+  }
+
+  function leaveActivity(socket) {
+    soloGames.delete(socket.id);
     leaveCurrentRoom(socket);
+  }
 
-    const rid = (roomId || '').toUpperCase().trim();
-    const room = rooms.get(rid);
-    if (!room) return socket.emit('error-msg', { message: 'Không tìm thấy phòng!' });
+  function turnInfo(room) {
+    return {
+      roomId: room.id,
+      currentTurn: playerNumber(room, room.players[room.turn]),
+      round: room.round,
+      turnId: room.turnId,
+      turnDuration: Math.max(0, room.paused ? room.remainingMs : room.turnDeadline - performance.now()) / 1000, paused: room.paused, players: playersInfo(room)
+    };
+  }
 
-    const maxCapacity = room.subMode === 'perm5' ? 4 : 2;
-    if (room.players.length >= maxCapacity) {
-      return socket.emit('error-msg', { message: `Phòng đã đầy (chế độ này tối đa ${maxCapacity} người chơi)!` });
-    }
-    if (room.phase !== 'waiting') return socket.emit('error-msg', { message: 'Trò chơi đã bắt đầu!' });
+  function startTurn(room, duration = turnMs) {
+    clearTimeout(room.turnTimer);
+    room.turnId++;
+    room.turnDeadline = performance.now() + duration;
+    room.turnTimer = setTimeout(() => timeOutTurn(room), duration);
+  }
 
-    room.players.push({ id: socket.id, number: room.players.length + 1 });
-    room.guesses[socket.id] = [];
-    playerRoom.set(socket.id, rid);
-    socket.join(rid);
-
-    broadcastRoomUpdate(room);
-  });
-
-  socket.on('start-game-host', () => {
-    const rid = playerRoom.get(socket.id);
-    const room = rid && rooms.get(rid);
-    if (!room || room.host !== socket.id || room.phase !== 'waiting') return;
-
-    if (room.subMode === 'perm5') {
-      if (room.players.length < 2 || room.players.length > 4) {
-        return socket.emit('error-msg', { message: 'Cần từ 2 đến 4 người chơi để bắt đầu!' });
-      }
-      room.phase = 'playing';
-      room.turn = 0;
-      const duration = getTurnDuration(room.subMode);
-      io.to(rid).emit('game-started-2p', {
-        currentTurn: room.players[0].number,
-        round: 1,
-        subMode: room.subMode,
-        max: room.max,
-        playerCount: room.players.length,
-        players: room.players.map(p => ({ number: p.number })),
-        turnDuration: duration
-      });
-      startTurnTimer(room);
-    } else {
-      if (room.players.length !== 2) {
-        return socket.emit('error-msg', { message: 'Chế độ này yêu cầu ĐÚNG 2 người chơi để bắt đầu!' });
-      }
-      room.phase = 'setting';
-      room.players.forEach(p => {
-        io.to(p.id).emit('your-info', { playerNumber: p.number, subMode: room.subMode, max: room.max });
-      });
-      io.to(rid).emit('room-ready', { subMode: room.subMode, max: room.max });
-    }
-  });
-
-  socket.on('set-secret', ({ secret }) => {
-    const rid = playerRoom.get(socket.id);
-    const room = rid && rooms.get(rid);
-    if (!room || room.phase !== 'setting' || !/^\d{4}$/.test(secret)) return;
-
-    room.secrets[socket.id] = secret;
-    socket.emit('secret-set');
-
-    if (Object.keys(room.secrets).length === room.players.length) {
-      room.phase = 'playing';
-      room.turn = 0;
-      const duration = getTurnDuration(room.subMode);
-      io.to(rid).emit('game-started-2p', {
-        currentTurn: 1, round: 1, subMode: room.subMode, max: room.max,
-        playerCount: room.players.length,
-        players: room.players.map(p => ({ number: p.number })),
-        turnDuration: duration
-      });
-      startTurnTimer(room);
-    }
-  });
-
-  socket.on('guess-2p', ({ guess }) => {
-    const rid = playerRoom.get(socket.id);
-    const room = rid && rooms.get(rid);
-    if (!room || room.phase !== 'playing') return;
-
-    const currentP = room.players[room.turn];
-    if (!currentP || currentP.id !== socket.id) return;
-
-    const isPerm = room.subMode === 'perm5';
-    const isValid = isPerm ? isPermutationValid(guess) : /^\d{4}$/.test(guess);
-    if (!isValid) return;
-
-    let result, won;
-    if (room.subMode === 'perm5') {
-      const evalRes = evaluatePermutation(guess, room.secret);
-      result = evalRes.correct;
-      won = evalRes.won;
-    } else if (room.subMode === 'highlow') {
-      const oppIdx = 1 - room.turn;
-      const oppId = room.players[oppIdx].id;
-      const oppSecret = room.secrets[oppId];
-      result = evaluateHighLow(guess, oppSecret);
-      won = (result === 'equal');
-    } else {
-      const oppIdx = 1 - room.turn;
-      const oppId = room.players[oppIdx].id;
-      const oppSecret = room.secrets[oppId];
-      result = evaluate(guess, oppSecret);
-      won = result.every(r => r === 2);
-    }
-
-    if (isPerm) {
-      room.sharedGuesses.push({ playerNumber: currentP.number, guess, result });
-    } else {
-      room.guesses[socket.id].push({ guess, result });
-    }
-
-    if (won) room.wonFlags[socket.id] = true;
-
-    // Broadcast guess to everyone in the room
-    io.to(rid).emit('guess-broadcast-2p', {
-      playerNumber: currentP.number,
-      guess,
-      result,
+  function startPlaying(room) {
+    room.phase = 'playing';
+    if (room.subMode === 'perm5') room.secret = MODES.perm5.generate();
+    touchRoom(room);
+    startTurn(room);
+    io.to(room.id).emit('game-started-2p', {
+      ...turnInfo(room),
       subMode: room.subMode,
-      maxAttempts: room.max
+      max: MODES[room.subMode].roomMax,
+      playerCount: room.players.length,
+      players: playersInfo(room)
     });
+  }
 
-    // === CASE 1: PERMUTATION 5 (SUDDEN DEATH / FIRST-TO-WIN) ===
-    if (isPerm) {
-      if (won) {
-        room.phase = 'finished';
-        clearTurnTimer(room);
-        const secrets = { secret: room.secret };
-        room.players.forEach(p => {
-          io.to(p.id).emit('game-over-2p', {
-            result: p.id === socket.id ? 'win' : 'lose',
-            winnerNumber: currentP.number,
-            secrets,
-            subMode: room.subMode
-          });
-        });
-        setTimeout(() => deleteRoom(rid), 60000);
-        return;
-      }
+  function startRoom(room) {
+    room.notice = undefined;
+    room.seats = new Map(room.players.map((player, index) => [player.id, index + 1]));
+    room.history = [];
+    room.secrets.clear();
+    room.winners.clear();
+    room.turn = 0;
+    room.round = 1;
+    room.paused = false;
+    room.lastResults = new Map();
+    const max = MODES[room.subMode].roomMax;
+    room.players.forEach((player, index) => {
+      player.emit('your-info', { playerNumber: index + 1, subMode: room.subMode, max });
+    });
+    if (room.subMode === 'perm5') {
+      startPlaying(room);
+    } else {
+      room.phase = 'setting';
+      touchRoom(room);
+      io.to(room.id).emit('room-ready', { subMode: room.subMode, max });
+    }
+  }
 
-      // Next turn
-      room.turn = (room.turn + 1) % room.players.length;
-      if (room.turn === 0) room.round++;
-      const nextP = room.players[room.turn];
-      const duration = getTurnDuration(room.subMode);
-      io.to(rid).emit('turn-update', { currentTurn: nextP.number, round: room.round, turnDuration: duration });
-      startTurnTimer(room);
+  function finishRoom(room) {
+    clearTimeout(room.turnTimer);
+    room.phase = 'finished';
+    room.lastResults = new Map();
+    const winner = room.winners.size === 1 ? room.players.find(player => room.winners.has(player.id)) : null;
+    if (winner) room.scores.set(winner.id, (room.scores.get(winner.id) ?? 0) + 1);
+    const secrets = room.subMode === 'perm5'
+      ? { secret: room.secret }
+      : { player1: room.secrets.get(room.players[0].id), player2: room.secrets.get(room.players[1].id) };
+    const winnerNumber = winner ? playerNumber(room, winner) : null;
+
+    room.players.forEach(player => {
+      let result = 'both-lose';
+      if (winnerNumber) result = player === winner ? 'win' : 'lose';
+      else if (room.winners.size > 1) result = 'draw';
+      const data = { result, winnerNumber, secrets, subMode: room.subMode, players: playersInfo(room) };
+      room.lastResults.set(player.id, data);
+      player.emit('game-over-2p', data);
+    });
+    touchRoom(room);
+  }
+
+  function advanceTurn(room) {
+    const lastPlayer = room.turn === room.players.length - 1;
+    const max = MODES[room.subMode].roomMax;
+    const finished = room.subMode === 'perm5'
+      ? room.winners.size > 0
+      : lastPlayer && (room.winners.size > 0 || room.round >= max);
+
+    if (finished) {
+      finishRoom(room);
       return;
     }
+    room.turn = lastPlayer ? 0 : room.turn + 1;
+    if (lastPlayer) room.round++;
+    startTurn(room);
+    io.to(room.id).emit('turn-update', turnInfo(room));
+  }
 
-    // === CASE 2: WORDLE & HIGH/LOW (2 PLAYERS, EVALUATED AT END OF ROUND) ===
-    const p0 = room.players[0];
-    const p1 = room.players[1];
-    const duration = getTurnDuration(room.subMode);
+  function timeOutTurn(room) {
+    if (rooms.get(room.id) !== room || room.phase !== 'playing' || room.paused) return;
+    io.to(room.id).emit('turn-timeout-notice', { playerNumber: playerNumber(room, room.players[room.turn]) });
+    advanceTurn(room);
+  }
 
-    if (room.turn === 0) {
-      // End of P1 turn -> Pass turn to P2
-      room.turn = 1;
-      io.to(rid).emit('turn-update', { currentTurn: p1.number, round: room.round, turnDuration: duration });
-      startTurnTimer(room);
-    } else {
-      // End of P2 turn -> END OF ROUND EVALUATION!
-      const p0Won = !!room.wonFlags[p0.id];
-      const p1Won = !!room.wonFlags[p1.id];
+  function reply(ack, error) {
+    if (typeof ack === 'function') ack(error ? { ok: false, message: error } : { ok: true });
+  }
 
-      if (p0Won || p1Won) {
-        room.phase = 'finished';
-        clearTurnTimer(room);
-        const secrets = {
-          player1: room.secrets[p0.id],
-          player2: room.secrets[p1.id]
-        };
 
-        let outcomeType = 'win';
-        let winnerNum = null;
-        if (p0Won && p1Won) {
-          outcomeType = 'draw';
-        } else if (p0Won) {
-          winnerNum = 1;
-        } else {
-          winnerNum = 2;
+  function snapshot(room, player) {
+    return { ...turnInfo(room), ...lobbyInfo(room, player), playerCount: room.players.length,
+      inLobby: room.phase === 'waiting' || room.returned.has(player.id),
+      history: room.history, secretSet: room.secrets.has(player.id), result: room.lastResults?.get(player.id) };
+  }
+
+  function updatePresence(room, departed) {
+    if (room.phase === 'playing') {
+      if (!room.players.every(player => player.connected)) {
+        if (!room.paused) {
+          room.remainingMs = Math.max(1, room.turnDeadline - performance.now());
+          clearTimeout(room.turnTimer);
+          room.paused = true;
         }
-
-        room.players.forEach(p => {
-          let userRes = 'lose';
-          if (outcomeType === 'draw') userRes = 'draw';
-          else if (p.number === winnerNum) userRes = 'win';
-
-          io.to(p.id).emit('game-over-2p', {
-            result: userRes,
-            winnerNumber: winnerNum,
-            secrets,
-            subMode: room.subMode
-          });
-        });
-
-        setTimeout(() => deleteRoom(rid), 60000);
-        return;
+      } else if (room.paused) {
+        room.paused = false;
+        startTurn(room, room.remainingMs);
       }
-
-      // Neither won in this round, check max attempts
-      if (room.round >= room.max) {
-        room.phase = 'finished';
-        clearTurnTimer(room);
-        const secrets = {
-          player1: room.secrets[p0.id],
-          player2: room.secrets[p1.id]
-        };
-        io.to(rid).emit('game-over-2p', { result: 'both-lose', secrets, subMode: room.subMode });
-        setTimeout(() => deleteRoom(rid), 60000);
-        return;
-      }
-
-      // Next round!
-      room.round++;
-      room.turn = 0;
-      io.to(rid).emit('turn-update', { currentTurn: p0.number, round: room.round, turnDuration: duration });
-      startTurnTimer(room);
+      io.to(room.id).emit('room-presence', { ...turnInfo(room), phase: room.phase, reconnectSeconds: reconnectMs / 1000, departed });
+    } else if (room.phase === 'setting') {
+      io.to(room.id).emit('room-presence', { ...turnInfo(room), phase: room.phase, reconnectSeconds: reconnectMs / 1000 });
+    } else {
+      broadcastRoomUpdate(room);
     }
+  }
+
+  function getClientIp(transport) {
+    const forwarded = transport.handshake.headers['x-forwarded-for'];
+    if (typeof forwarded === 'string' && forwarded.trim()) {
+      return forwarded.split(',')[0].trim();
+    }
+    return transport.handshake.address || 'unknown';
+  }
+
+  io.use((transport, next) => {
+    const supplied = transport.handshake.auth?.sessionToken;
+    const existing = typeof supplied === 'string' ? sessions.get(supplied) : null;
+    if (existing?.connected) {
+      const error = new Error('Phiên này đang mở ở một kết nối khác.');
+      error.data = { code: 'SESSION_IN_USE' };
+      return next(error);
+    }
+    const ip = getClientIp(transport);
+    if ((connectionsByIp.get(ip) ?? 0) >= maxConnectionsPerIp) {
+      return next(new Error('Quá nhiều kết nối từ địa chỉ này.'));
+    }
+    if (!existing && sessions.size >= maxSessions) {
+      return next(new Error('Máy chủ đang quá tải, vui lòng thử lại sau.'));
+    }
+    next();
   });
 
-  // ========== Disconnect ==========
-  socket.on('disconnect', () => {
-    removeFromQueue(socket.id);
-    spGames.delete(socket.id);
-    leaveCurrentRoom(socket);
-  });
-});
+  io.on('connection', transport => {
+    const clientIp = getClientIp(transport);
+    connectionsByIp.set(clientIp, (connectionsByIp.get(clientIp) ?? 0) + 1);
+    let ipReleased = false;
+    const releaseIp = () => {
+      if (ipReleased) return;
+      ipReleased = true;
+      const nextCount = (connectionsByIp.get(clientIp) ?? 1) - 1;
+      if (nextCount <= 0) connectionsByIp.delete(clientIp);
+      else connectionsByIp.set(clientIp, nextCount);
+    };
 
-const PORT = process.env.PORT || 3000;
-server.listen(PORT, () => console.log(`Server: http://localhost:${PORT}`));
+    const rateState = { count: 0, resetAt: performance.now() + rateLimitWindowMs };
+    transport.use((packet, next) => {
+      const now = performance.now();
+      if (now >= rateState.resetAt) {
+        rateState.count = 0;
+        rateState.resetAt = now + rateLimitWindowMs;
+      }
+      rateState.count++;
+      if (rateState.count > rateLimitMax) {
+        const ack = typeof packet[packet.length - 1] === 'function' ? packet[packet.length - 1] : null;
+        if (ack) ack({ ok: false, message: 'Bạn thao tác quá nhanh, vui lòng chậm lại.' });
+        else transport.emit('error-msg', { message: 'Bạn thao tác quá nhanh, vui lòng chậm lại.' });
+        return;
+      }
+      next();
+    });
+
+    const supplied = transport.handshake.auth?.sessionToken;
+    let socket = typeof supplied === 'string' ? sessions.get(supplied) : null;
+    const resumed = !!socket;
+    if (!socket) {
+      socket = {
+        id: randomUUID(), token: randomBytes(32).toString('hex'), nickname: '',
+        emit(event, data) { this.transport.emit(event, data); },
+        on(event, handler) { this.transport.on(event, handler); },
+        join(room) { return this.transport.join(room); },
+        leave(room) { return this.transport.leave(room); },
+        get connected() { return this.transport.connected; }
+      };
+      sessions.set(socket.token, socket);
+      playersById.set(socket.id, socket);
+    }
+    clearTimeout(socket.expiry);
+    socket.transport = transport;
+    socket.emit('session-token', { token: socket.token });
+    const existingRoom = playerRoom.get(socket.id);
+    if (existingRoom) {
+      socket.join(existingRoom.id);
+      updatePresence(existingRoom);
+      socket.emit('session-restored', snapshot(existingRoom, socket));
+    } else if (resumed || supplied) socket.emit('session-ended');
+
+    socket.on('set-nickname', (payload, ack) => {
+      const nickname = payload?.nickname;
+      if (typeof nickname !== 'string' || !nickname.trim() || Array.from(nickname.trim()).length > 20 || /[\u0000-\u001f\u007f]/.test(nickname)) return reply(ack, 'Tên cần từ 1 đến 20 ký tự.');
+      socket.nickname = nickname.trim();
+      const room = playerRoom.get(socket.id);
+      if (room?.phase === 'waiting') broadcastRoomUpdate(room);
+      reply(ack);
+    });
+    socket.on('return-to-room', ack => {
+      const room = playerRoom.get(socket.id);
+      if (!room || !['finished', 'waiting'].includes(room.phase)) return reply(ack, 'Chưa thể về sảnh.');
+      if (room.phase === 'finished') room.returned.add(socket.id);
+      touchRoom(room);
+      updateResultsLobby(room);
+      reply(ack);
+    });
+
+    socket.on('start-1p', payload => {
+      leaveActivity(socket);
+      const subMode = getMode(payload);
+      const { generate, soloMax: max } = MODES[subMode];
+      soloGames.set(socket.id, { secret: generate(), attempts: 0, max, subMode });
+      socket.emit('game-started-1p', { subMode, max });
+    });
+
+    socket.on('guess-1p', (payload, ack) => {
+      const game = soloGames.get(socket.id);
+      const guess = payload?.guess;
+      if (!game) return reply(ack, 'Ván chơi đã kết thúc.');
+      if (!isGuessValid(guess, game.subMode)) return reply(ack, 'Dự đoán không hợp lệ.');
+
+      const { result, won } = scoreGuess(guess, game.secret, game.subMode);
+      game.attempts++;
+      const gameOver = won || game.attempts >= game.max;
+      socket.emit('guess-result-1p', {
+        guess, result, won, gameOver,
+        attemptsUsed: game.attempts, maxAttempts: game.max, subMode: game.subMode,
+        secret: gameOver ? game.secret : null
+      });
+      if (gameOver) soloGames.delete(socket.id);
+      reply(ack);
+    });
+
+    socket.on('find-random-match', payload => {
+      if (!socket.nickname) return socket.emit('error-msg', { message: 'Vui lòng nhập tên hiển thị trước khi chơi.' });
+      if (playerRoom.has(socket.id)) return;
+      const subMode = getMode(payload);
+      const capacity = MODES[subMode].capacity;
+      let room = null;
+      for (const candidate of rooms.values()) {
+        if (
+          candidate.isPublic &&
+          candidate.subMode === subMode &&
+          candidate.phase === 'waiting' &&
+          candidate.players.length < capacity &&
+          !candidate.kicked.has(socket.id)
+        ) {
+          room = candidate;
+          break;
+        }
+      }
+      leaveActivity(socket);
+      if (!room) {
+        if (rooms.size >= maxRooms) {
+          return socket.emit('error-msg', { message: 'Máy chủ đã đạt giới hạn số phòng, vui lòng thử lại sau.' });
+        }
+        room = createRoom(socket, subMode, true);
+      } else {
+        addPlayer(room, socket);
+        room.notice = undefined;
+      }
+      broadcastRoomUpdate(room);
+    });
+
+    socket.on('leave-room', () => leaveActivity(socket));
+
+    socket.on('kick-player', (payload, ack) => {
+      const room = playerRoom.get(socket.id);
+      if (!room || room.id !== payload?.roomId || room.host !== socket) {
+        return reply(ack, 'Chỉ chủ phòng hiện tại mới có thể mời người chơi rời phòng.');
+      }
+      if (room.phase !== 'waiting' && room.phase !== 'finished') {
+        return reply(ack, 'Không thể mời người chơi rời phòng khi trận đấu đang diễn ra.');
+      }
+      const target = room.players.find(player => player.id === payload.playerId);
+      if (!target || target === socket) return reply(ack, 'Không thể mời người chơi này rời phòng.');
+      room.kicked.add(target.id);
+      target.emit('room-kicked', { message: 'Chủ phòng đã mời bạn rời phòng.' });
+      leaveCurrentRoom(target);
+      reply(ack);
+    });
+
+    socket.on('create-room', payload => {
+      if (!socket.nickname) return socket.emit('error-msg', { message: 'Vui lòng nhập tên hiển thị trước khi chơi.' });
+      if (rooms.size >= maxRooms) {
+        return socket.emit('error-msg', { message: 'Máy chủ đã đạt giới hạn số phòng, vui lòng thử lại sau.' });
+      }
+      leaveActivity(socket);
+      broadcastRoomUpdate(createRoom(socket, getMode(payload)));
+    });
+
+    socket.on('change-room-submode', payload => {
+      const room = playerRoom.get(socket.id);
+      if (!room || room.host !== socket || room.phase !== 'waiting' || room.isPublic) return;
+      const subMode = getMode(payload);
+      if (room.players.length > MODES[subMode].capacity) {
+        socket.emit('error-msg', { message: 'Phòng có quá nhiều người cho chế độ này.' });
+        return;
+      }
+      room.subMode = subMode;
+      touchRoom(room);
+      broadcastRoomUpdate(room);
+    });
+
+    socket.on('join-room', payload => {
+      if (!socket.nickname) return socket.emit('error-msg', { message: 'Vui lòng nhập tên hiển thị trước khi chơi.' });
+      const roomId = typeof payload?.roomId === 'string' ? payload.roomId.trim().toUpperCase() : '';
+      const room = rooms.get(roomId);
+      if (!room) return socket.emit('error-msg', { message: 'Không tìm thấy phòng!' });
+      if (room.kicked.has(socket.id)) return socket.emit('error-msg', { message: 'Chủ phòng đã mời bạn rời phòng này.' });
+      if (room.phase !== 'waiting') return socket.emit('error-msg', { message: room.phase === 'finished' ? 'Phòng đang xem kết quả. Hãy thử lại khi mọi người về sảnh.' : 'Trò chơi đã bắt đầu!' });
+      if (playerRoom.get(socket.id) === room) return broadcastRoomUpdate(room);
+      const { capacity } = MODES[room.subMode];
+      if (room.players.length >= capacity) {
+        return socket.emit('error-msg', { message: 'Phòng đã đầy (tối đa ' + capacity + ' người)!' });
+      }
+      leaveActivity(socket);
+      addPlayer(room, socket);
+      room.notice = undefined;
+      broadcastRoomUpdate(room);
+    });
+
+    socket.on('start-game-host', (ack) => {
+      const room = playerRoom.get(socket.id);
+      if (!room || room.host !== socket || room.phase !== 'waiting') {
+        return reply(ack, 'Phòng chưa thể bắt đầu ván.');
+      }
+      if (!canStart(room)) {
+        const message = 'Chưa đủ người để bắt đầu.';
+        if (typeof ack === 'function') return reply(ack, message);
+        return socket.emit('error-msg', { message });
+      }
+      startRoom(room);
+      reply(ack);
+    });
+
+    socket.on('set-secret', (payload, ack) => {
+      const room = playerRoom.get(socket.id);
+      const secret = payload?.secret;
+      if (!room || room.phase !== 'setting') return reply(ack, 'Đã kết thúc thời gian đặt mật mã.');
+      if (room.players.some(player => !player.connected)) return reply(ack, 'Đang chờ người chơi kết nối lại.');
+      if (!isFourDigits(secret)) return reply(ack, 'Nhập đủ 4 chữ số.');
+      if (room.secrets.has(socket.id)) return reply(ack, 'Bạn đã đặt mật mã.');
+
+      room.secrets.set(socket.id, secret);
+      touchRoom(room);
+      socket.emit('secret-set');
+      reply(ack);
+      if (room.secrets.size === room.players.length) startPlaying(room);
+    });
+
+    socket.on('guess-2p', (payload, ack) => {
+      const room = playerRoom.get(socket.id);
+      if (!room || room.phase !== 'playing') return reply(ack, 'Ván chơi đã kết thúc.');
+      if (room.paused) return reply(ack, 'Đang chờ người chơi kết nối lại.');
+      if (room.players[room.turn] !== socket) return reply(ack, 'Chưa đến lượt bạn.');
+      if (payload?.turnId !== undefined && payload.turnId !== room.turnId) {
+        return reply(ack, 'Lượt đoán đã thay đổi.');
+      }
+      if (performance.now() >= room.turnDeadline) {
+        timeOutTurn(room);
+        return reply(ack, 'Đã hết thời gian đoán.');
+      }
+
+      const guess = payload?.guess;
+      if (!isGuessValid(guess, room.subMode)) return reply(ack, 'Dự đoán không hợp lệ.');
+      const secret = room.subMode === 'perm5' ? room.secret : room.secrets.get(room.players[1 - room.turn].id);
+      const { result, won } = scoreGuess(guess, secret, room.subMode);
+      touchRoom(room);
+      if (won) room.winners.add(socket.id);
+      const broadcast = {
+        playerNumber: playerNumber(room, socket), nickname: displayName(room, socket), guess, result, subMode: room.subMode,
+        maxAttempts: MODES[room.subMode].roomMax
+      };
+      room.history.push(broadcast);
+      io.to(room.id).emit('guess-broadcast-2p', broadcast);
+      reply(ack);
+      advanceTurn(room);
+    });
+
+    socket.on('disconnect', () => {
+      releaseIp();
+      if (socket.transport !== transport) return;
+      soloGames.delete(socket.id);
+      const room = playerRoom.get(socket.id);
+      if (room) updatePresence(room);
+      socket.expiry = setTimeout(() => {
+        leaveActivity(socket);
+        sessions.delete(socket.token);
+        playersById.delete(socket.id);
+      }, reconnectMs);
+    });
+  });
+
+  function close() {
+    for (const player of sessions.values()) clearTimeout(player.expiry);
+    for (const room of rooms.values()) deleteRoom(room);
+    io.disconnectSockets(true);
+    for (const player of sessions.values()) clearTimeout(player.expiry);
+    sessions.clear();
+    playersById.clear();
+    connectionsByIp.clear();
+    return io.close();
+  }
+
+  return { server, close };
+}
+
+if (require.main === module) {
+  const { server, close } = createGameServer();
+  const port = process.env.PORT || 3000;
+  server.listen(port, () => console.log('Server: http://localhost:' + port));
+  const shutdown = (signal) => {
+    console.log(`Received ${signal}, shutting down...`);
+    close();
+    server.close(() => process.exit(0));
+    setTimeout(() => process.exit(0), 5000).unref();
+  };
+  process.on('SIGTERM', () => shutdown('SIGTERM'));
+  process.on('SIGINT', () => shutdown('SIGINT'));
+}
+
+module.exports = { createGameServer };

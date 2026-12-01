@@ -5,7 +5,9 @@
   "main": "server.js",
   "scripts": {
     "start": "node server.js",
-    "dev": "node server.js"
+    "dev": "node server.js",
+    "test": "node test/game.test.js",
+    "test:e2e": "node test/browser.test.cjs"
   },
   "dependencies": {
     "express": "^4.21.0",

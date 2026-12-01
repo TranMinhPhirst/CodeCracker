@@ -1,5 +1,16 @@
 (() => {
-  const socket = io();
+  let sessionToken = '';
+  try { sessionToken = sessionStorage.getItem('cc-session') || ''; } catch {}
+  const socket = io({ transports: ['websocket', 'polling'], tryAllTransports: true, auth: done => done({ sessionToken }) });
+  let sessionConflictRetries = 0;
+  window.addEventListener('pagehide', () => socket.disconnect());
+  window.addEventListener('pageshow', event => { if (event.persisted) socket.connect(); });
+  let inRoom = false;
+  let roomPlayers = [];
+  function playerLabel(number) {
+    return roomPlayers.find(player => player.number === number)?.nickname || 'Người chơi';
+  }
+
 
   // ===== STATE =====
   let selectedSubMode = 'wordle';       // 'wordle' | 'highlow' | 'perm5' (Menu 1P)
@@ -9,28 +20,36 @@
 
   let mode = null;              // '1p' | '2p'
   let playerNumber = null;
-  let isHost = false;
-  let roomPlayers = [];
-  let playerGuesses = {};       // pNum -> [{ guess, result }]
-  let sharedGuesses = [];       // [{ playerNumber, guess, result }] for shared board perm5
+  let playerGuesses = {};
+  let sharedGuesses = 0;
   let isMyTurn = true;
-  let currentTurnNumber = 1;
   let currentRound = 1;
-  let roomId = null;
   let gameActive = false;
-  let isSubmitting = false;
   let timerInterval = null;
-  let currentTimerSec = 0;
 
   // ===== DOM =====
   const $ = (s) => document.querySelector(s);
   const $$ = (s) => document.querySelectorAll(s);
   const show = (el) => el.classList.remove('hidden');
   const hide = (el) => el.classList.add('hidden');
+  const phoneLayout = window.matchMedia('(max-width: 600px), (max-width: 900px) and (max-height: 480px) and (pointer: coarse)');
+
+  function syncMatchViewport() {
+    const viewport = window.visualViewport;
+    const height = viewport?.scale === 1 ? viewport.height : window.innerHeight;
+    document.documentElement.classList.toggle('short-match-viewport', phoneLayout.matches && height < 480);
+  }
+  phoneLayout.addEventListener('change', syncMatchViewport);
+  window.visualViewport?.addEventListener('resize', syncMatchViewport);
+  window.addEventListener('resize', syncMatchViewport);
+  syncMatchViewport();
 
   function showScreen(id) {
-    $$('.screen').forEach(s => s.classList.remove('active'));
-    $(`#${id}`).classList.add('active');
+    $$('.screen').forEach(screen => screen.classList.toggle('active', screen.id === id));
+    document.body.classList.toggle('game-open', id === 'game-screen');
+    $('#help-link').classList.toggle('hidden', id !== 'menu-screen');
+    window.scrollTo(0, 0);
+    document.getElementById(id).querySelector('h1, h2').focus({ preventScroll: true });
   }
 
   // ===== TURN TIMER HELPERS =====
@@ -40,65 +59,62 @@
       timerInterval = null;
     }
     hide($('#timer-label'));
-    hide($('#turn-timer-banner'));
   }
 
   function startTurnTimer(duration) {
     stopTurnTimer();
     if (!gameActive || mode === '1p') return;
 
-    currentTimerSec = duration;
+    const deadline = performance.now() + duration * 1000;
     show($('#timer-label'));
-    show($('#turn-timer-banner'));
-    updateTimerDisplay(currentTimerSec);
+    updateTimerDisplay(Math.ceil(duration));
 
     timerInterval = setInterval(() => {
-      currentTimerSec--;
-      if (currentTimerSec < 0) currentTimerSec = 0;
-      updateTimerDisplay(currentTimerSec);
-      if (currentTimerSec <= 0) {
+      const seconds = Math.max(0, Math.ceil((deadline - performance.now()) / 1000));
+      updateTimerDisplay(seconds);
+      if (seconds === 0) {
         clearInterval(timerInterval);
         timerInterval = null;
       }
-    }, 1000);
+    }, 200);
   }
 
   function updateTimerDisplay(sec) {
     const labelSec = $('#timer-sec');
-    const countSec = $('#turn-timer-count');
-    if (labelSec) labelSec.textContent = sec;
-    if (countSec) countSec.textContent = sec;
-
-    const timerLabel = $('#timer-label');
-    const timerBanner = $('#turn-timer-banner');
-
-    if (sec <= 5) {
-      if (timerLabel) timerLabel.classList.add('warning');
-      if (timerBanner) timerBanner.classList.add('warning');
-    } else {
-      if (timerLabel) timerLabel.classList.remove('warning');
-      if (timerBanner) timerBanner.classList.remove('warning');
-    }
+    if (labelSec.textContent !== String(sec)) labelSec.textContent = sec;
+    $('#timer-label').classList.toggle('warning', sec <= 5);
   }
 
   // ===== SUBMODE TABS (MENU) =====
-  $$('.submode-btn[data-mode]').forEach(btn => {
+  const demoSummaries = {
+    wordle: 'Ví dụ Decoder 4D, mật mã 7024 được giải ở lượt thứ ba.',
+    highlow: 'Ví dụ HighLow Clash, mật mã lớn hơn 5000, nhỏ hơn 7500 và bằng 7024.',
+    perm5: 'Ví dụ PermuRush, hai lượt đầu đúng 0 và 2 vị trí. Mật mã là 31524.'
+  };
+  const modeButtons = $$('.submode-btn[data-mode]');
+  function selectMode(key) {
+    selectedSubMode = key;
+    modeButtons.forEach(button => {
+      const modeKey = button.dataset.mode;
+      const selected = modeKey === key;
+      button.classList.toggle('active', selected);
+      button.setAttribute('aria-pressed', String(selected));
+      $('#rules-' + modeKey).classList.toggle('hidden', !selected);
+      $('#preview-' + modeKey).classList.toggle('hidden', !selected);
+    });
+    $('#preview-summary').textContent = demoSummaries[key];
+  }
+  const initialMode = new URL(window.location.href).searchParams.get('mode');
+  if (Object.hasOwn(demoSummaries, initialMode)) selectMode(initialMode);
+  modeButtons.forEach(btn => {
     btn.addEventListener('click', () => {
-      $$('.submode-btn[data-mode]').forEach(b => b.classList.remove('active'));
-      btn.classList.add('active');
-      selectedSubMode = btn.dataset.mode;
-
-      hide($('#rules-wordle'));
-      hide($('#rules-highlow'));
-      hide($('#rules-perm5'));
-
-      if (selectedSubMode === 'highlow') show($('#rules-highlow'));
-      else if (selectedSubMode === 'perm5') show($('#rules-perm5'));
-      else show($('#rules-wordle'));
+      selectMode(btn.dataset.mode);
+      const url = new URL(window.location.href);
+      if (selectedSubMode === 'wordle') url.searchParams.delete('mode');
+      else url.searchParams.set('mode', selectedSubMode);
+      window.history.replaceState(null, '', url);
     });
   });
-
-  // Submode is chosen from the main menu!
 
   // ===== SINGLE HIDDEN DIGIT INPUT CONTROLLER =====
   function setupDigitInputs(container, isPerm5 = false) {
@@ -110,6 +126,7 @@
 
     const targetLength = isPerm5 ? 5 : 4;
     hiddenInput.maxLength = targetLength;
+    container.classList.toggle('five-digits', isPerm5);
 
     if (tile5) {
       if (isPerm5) show(tile5); else hide(tile5);
@@ -133,18 +150,6 @@
     }
 
     hiddenInput.oninput = updateTiles;
-
-    hiddenInput.onkeydown = (e) => {
-      if (e.key === 'Enter') {
-        e.preventDefault();
-        e.stopPropagation();
-        const form = hiddenInput.closest('#guess-form') || hiddenInput.closest('.panel');
-        const btn = form?.querySelector('.btn-primary');
-        if (btn && !btn.disabled) btn.click();
-      }
-    };
-
-    container.onclick = () => hiddenInput.focus();
     updateTiles();
   }
 
@@ -158,12 +163,11 @@
     if (hiddenInput) {
       hiddenInput.value = '';
       hiddenInput.dispatchEvent(new Event('input'));
-      setTimeout(() => hiddenInput.focus(), 60);
     }
   }
 
   // ===== RENDER ROWS & GRID =====
-  function createGuessRow(guess, result, rowNum, subMode, pNum = null) {
+  function createGuessRow(guess, result, rowNum, subMode, pNum, nickname) {
     const row = document.createElement('div');
 
     if (subMode === 'highlow') {
@@ -173,13 +177,6 @@
       num.className = 'guess-row-num';
       num.textContent = rowNum;
       row.appendChild(num);
-
-      if (pNum) {
-        const pBadge = document.createElement('div');
-        pBadge.className = `player-tag-badge p${pNum}`;
-        pBadge.textContent = `P${pNum}`;
-        row.appendChild(pBadge);
-      }
 
       for (let i = 0; i < 4; i++) {
         const cell = document.createElement('div');
@@ -211,7 +208,9 @@
       if (pNum) {
         const pBadge = document.createElement('div');
         pBadge.className = `player-tag-badge p${pNum}`;
-        pBadge.textContent = `P${pNum}`;
+        const label = nickname || playerLabel(pNum);
+        pBadge.textContent = label;
+        pBadge.title = label;
         row.appendChild(pBadge);
       }
 
@@ -225,10 +224,10 @@
       const badge = document.createElement('div');
       if (result === 5) {
         badge.className = 'guess-badge equal';
-        badge.textContent = '✓ 5 Correct';
+        badge.textContent = '✓ Đúng cả 5';
       } else {
         badge.className = 'guess-badge perm-correct';
-        badge.textContent = `${result} Correct`;
+        badge.textContent = `${result} vị trí đúng`;
       }
       row.appendChild(badge);
     } else {
@@ -239,19 +238,25 @@
       num.textContent = rowNum;
       row.appendChild(num);
 
-      if (pNum) {
-        const pBadge = document.createElement('div');
-        pBadge.className = `player-tag-badge p${pNum}`;
-        pBadge.textContent = `P${pNum}`;
-        row.appendChild(pBadge);
-      }
-
-      const cls = { 2: 'correct', 1: 'partial', 0: 'wrong' };
+      const clues = {
+        2: { style: 'correct', symbol: '✓', label: 'đúng vị trí' },
+        1: { style: 'partial', symbol: '↔', label: 'sai vị trí' },
+        0: { style: 'wrong', symbol: '×', label: 'không khớp' }
+      };
       for (let i = 0; i < 4; i++) {
+        const clue = clues[result[i]];
         const cell = document.createElement('div');
-        cell.className = 'guess-cell ' + (cls[result[i]] || 'wrong');
-        cell.textContent = guess[i];
-        cell.style.animationDelay = `${i * 0.12}s`;
+        cell.className = 'guess-cell ' + clue.style;
+        const digit = document.createElement('span');
+        digit.textContent = guess[i];
+        const symbol = document.createElement('span');
+        symbol.className = 'guess-clue';
+        symbol.textContent = clue.symbol;
+        symbol.setAttribute('aria-hidden', 'true');
+        const description = document.createElement('span');
+        description.className = 'visually-hidden';
+        description.textContent = ' ' + clue.label;
+        cell.append(digit, symbol, description);
         row.appendChild(cell);
       }
     }
@@ -259,468 +264,806 @@
     return row;
   }
 
-  function renderGrid(gridEl, guesses, maxRows, subMode, isShared = false) {
-    if (!gridEl) return;
-    gridEl.innerHTML = '';
 
-    guesses.forEach((g, i) => {
-      gridEl.appendChild(createGuessRow(g.guess, g.result, i + 1, subMode, isShared ? g.playerNumber : null));
-    });
+  const modeTitles = { wordle: 'Decoder 4D', highlow: 'HighLow Clash', perm5: 'PermuRush' };
+  const boardHints = {
+    wordle: '✓ Đúng vị trí · ↔ Sai vị trí · × Không khớp',
+    highlow: 'Gợi ý so sánh mật mã với số bạn vừa đoán.',
+    perm5: 'Mỗi hàng cho biết số chữ số nằm đúng vị trí.'
+  };
+  const roomRules = {
+    wordle: 'Decoder 4D (phòng 2 người)',
+    highlow: 'HighLow Clash (phòng 2 người)',
+    perm5: 'PermuRush · Ghép ngẫu nhiên hoặc tạo phòng 2–4 người'
+  };
+  let turnId = null;
+  let pendingGuess = null;
+  let pendingHostStart = false;
+  let resultTimer = null;
+  const errorTimers = new Map();
+  const errorFields = {
+    '#nickname-error': '#nickname',
+    '#lobby-error': '#input-room-code',
+    '#secret-error': '#secret-code',
+    '#guess-error': '#guess-code'
+  };
 
-    if (guesses.length > 0) {
-      const lastRow = gridEl.lastElementChild;
-      if (lastRow) lastRow.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
-    }
+  function setEmptyBoard(grid, message) {
+    const empty = document.createElement('p');
+    empty.className = 'board-empty';
+    empty.textContent = message;
+    grid.replaceChildren(empty);
+    grid.removeAttribute('data-scrollable');
   }
 
-  // ===== RENDER MULTI-PLAYER SEPARATE BOARDS (Wordle / HighLow - Exactly 2 Players) =====
-  function buildMultiPlayerBoards(playersList, subMode, max) {
+  function appendGuess(grid, guess, result, count, player, nickname) {
+    const nearEnd = grid.scrollHeight - grid.clientHeight - grid.scrollTop <= 12;
+    if (count === 1) grid.replaceChildren();
+    grid.appendChild(createGuessRow(guess, result, count, activeSubMode, player, nickname));
+    grid.toggleAttribute('data-scrollable', count > 4);
+    if (nearEnd) requestAnimationFrame(() => { grid.scrollTop = grid.scrollHeight; });
+  }
+
+  function setButtonPending(button, pending) {
+    button.disabled = pending || Boolean(button.closest('form').querySelector('input').readOnly);
+    if (pending) button.setAttribute('aria-busy', 'true');
+    else button.removeAttribute('aria-busy');
+    button.querySelector('.button-label').textContent = pending ? button.dataset.pendingLabel : button.dataset.readyLabel;
+  }
+
+  function focusCode(input) {
+    if (document.activeElement !== input) input.focus();
+  }
+
+  function buildMultiPlayerBoards(players) {
     const container = $('#multi-grid-container');
-    container.innerHTML = '';
-    
-    // For Wordle/HighLow, strictly limit to 2 players maximum
-    const validPlayers = subMode === 'perm5' ? playersList : playersList.slice(0, 2);
-    const count = validPlayers.length;
-    container.className = `multi-grid-container cols-${count}`;
-
-    validPlayers.forEach(p => {
-      const pNum = p.number;
-      playerGuesses[pNum] = playerGuesses[pNum] || [];
-
-      const sec = document.createElement('div');
-      sec.className = 'board-section';
-      sec.id = `board-sec-p${pNum}`;
-
-      const lbl = document.createElement('p');
-      lbl.className = 'board-label';
-      lbl.id = `board-label-p${pNum}`;
-      lbl.textContent = (pNum === playerNumber) ? `Bạn (Người chơi ${pNum})` : `Người chơi ${pNum}`;
-      sec.appendChild(lbl);
-
+    container.replaceChildren();
+    players.forEach(({ number }) => {
+      const section = document.createElement('div');
+      section.className = 'board-section';
+      const label = document.createElement('h4');
+      label.className = 'board-label';
+      label.id = 'board-label-p' + number;
+      label.textContent = playerLabel(number) + (number === playerNumber ? ' (Bạn)' : '');
       const grid = document.createElement('div');
       grid.className = 'guess-grid';
-      grid.id = `grid-p${pNum}`;
-      sec.appendChild(grid);
-
-      container.appendChild(sec);
-      renderGrid(grid, playerGuesses[pNum], max, subMode, false);
+      grid.id = 'grid-p' + number;
+      grid.tabIndex = 0;
+      grid.setAttribute('role', 'log');
+      grid.setAttribute('aria-labelledby', label.id);
+      setEmptyBoard(grid, 'Chưa có dự đoán.');
+      section.append(label, grid);
+      container.appendChild(section);
+      playerGuesses[number] = 0;
     });
   }
 
-  // ===== MENU =====
+  function canSend() {
+    if (socket.connected) {
+      hideError('#session-notice');
+      return true;
+    }
+    showError('#session-notice', 'Đang kết nối máy chủ. Vui lòng thử lại sau.');
+    return false;
+  }
+
+  function send(event, data) {
+    if (canSend()) socket.emit(event, data);
+  }
+
+  function returnToMenu() {
+    resetGame();
+    showScreen('menu-screen');
+  }
+
+  function leaveGame() {
+    if (socket.connected) socket.emit('leave-room');
+    returnToMenu();
+  }
+
+  function prepareGuessEntry(subMode, label) {
+    startGame({ subMode, max: null }, label, true);
+    $('#round-label').textContent = 'Đang mở ván…';
+    hide($('#turn-indicator'));
+    show($('#guess-form'));
+    // Focusing during the tap lets mobile browsers open their software keyboard.
+    focusCode($('#guess-code'));
+  }
+
+  function getValidNickname() {
+    const nickname = $('#nickname').value.trim();
+    if (!nickname || Array.from(nickname).length > 20 || /[\u0000-\u001f\u007f]/.test(nickname)) return '';
+    return nickname;
+  }
+
+  function saveNickname() {
+    const nickname = getValidNickname();
+    if (!nickname) {
+      try {
+        sessionStorage.removeItem('cc-nickname');
+        localStorage.removeItem('cc-nickname');
+      } catch {}
+      return false;
+    }
+    try { sessionStorage.setItem('cc-nickname', nickname); } catch {}
+    try { localStorage.setItem('cc-nickname', nickname); } catch {}
+    if (socket.connected) socket.emit('set-nickname', { nickname });
+    return true;
+  }
+
+  function requireNickname(message = 'Vui lòng nhập tên hiển thị trước khi chơi đối kháng.') {
+    if (saveNickname()) {
+      hideError('#nickname-error');
+      return true;
+    }
+    if (!$('#menu-screen').classList.contains('active')) returnToMenu();
+    showFieldError('#nickname', '#nickname-error', message);
+    return false;
+  }
+
+  try { $('#nickname').value = sessionStorage.getItem('cc-nickname') ?? localStorage.getItem('cc-nickname') ?? ''; } catch {}
+  $('#nickname').addEventListener('change', saveNickname);
+
   $('#btn-1p').addEventListener('click', () => {
+    if (!canSend()) return;
+    hideError('#nickname-error');
+    saveNickname();
     mode = '1p';
+    if (phoneLayout.matches) prepareGuessEntry(selectedSubMode, 'Chơi đơn');
     socket.emit('start-1p', { subMode: selectedSubMode });
   });
-
-  $('#btn-2p').addEventListener('click', () => {
+  function getInviteCodeFromUrl() {
+    const code = new URL(window.location.href).searchParams.get('room')?.toUpperCase() || '';
+    return /^[A-HJ-NP-Z2-9]{5}$/.test(code) ? code : '';
+  }
+  function openLobby() {
     mode = '2p';
     selectedLobbySubMode = selectedSubMode;
-    
-    const modeTitles = {
-      wordle: 'Luật: 🧩 Decoder 4D (Phòng 2 người)',
-      highlow: 'Luật: 📈 HighLow Clash (Phòng 2 người)',
-      perm5: 'Luật: 🎲 PermuRush (Phòng 2-4 người)'
-    };
-    $('#lobby-selected-mode-tag').textContent = modeTitles[selectedLobbySubMode] || '';
+    $('#lobby-selected-mode-tag').textContent = roomRules[selectedLobbySubMode];
+    const invite = getInviteCodeFromUrl();
+    if (invite && !$('#input-room-code').value.trim()) $('#input-room-code').value = invite;
     showScreen('lobby-screen');
+  }
+  $('#btn-2p').addEventListener('click', () => {
+    if (!requireNickname()) return;
+    openLobby();
   });
+  const inviteCode = getInviteCodeFromUrl();
+  if (inviteCode) {
+    $('#input-room-code').value = inviteCode;
+    if (getValidNickname()) openLobby();
+    else showFieldError('#nickname', '#nickname-error', 'Nhập tên hiển thị trước khi vào phòng.');
+  }
 
-  // ===== LOBBY =====
-  $('#btn-back-lobby').addEventListener('click', () => {
-    socket.emit('cancel-random-match');
-    socket.emit('leave-room');
-    resetGame();
-    showScreen('menu-screen');
-  });
+  async function copyInvite(asLink) {
+    const code = $('#room-code-display').textContent;
+    const url = new URL(window.location.pathname, window.location.origin);
+    url.searchParams.set('room', code);
+    url.searchParams.set('mode', selectedLobbySubMode);
+    const value = asLink ? url.href : code;
 
+    hide($('#invite-fallback'));
+    try {
+      await navigator.clipboard.writeText(value);
+      $('#invite-status').textContent = asLink ? 'Đã sao chép link mời.' : 'Đã sao chép mã phòng.';
+    } catch {
+      const input = $('#invite-value');
+      input.value = value;
+      show($('#invite-fallback'));
+      input.focus();
+      input.select();
+      $('#invite-status').textContent = 'Sao chép nội dung đã chọn để gửi cho bạn.';
+    }
+  }
+  $('#btn-copy-code').addEventListener('click', () => copyInvite(false));
+  $('#btn-copy-invite').addEventListener('click', () => copyInvite(true));
+  $('#btn-back-lobby').addEventListener('click', leaveGame);
   $('#btn-random-match').addEventListener('click', () => {
-    socket.emit('find-random-match', { subMode: selectedLobbySubMode });
+    if (requireNickname()) send('find-random-match', { subMode: selectedLobbySubMode });
   });
-
-  $('#btn-cancel-match').addEventListener('click', () => {
-    socket.emit('cancel-random-match');
-    socket.emit('leave-room');
-  });
-
   $('#btn-create-room').addEventListener('click', () => {
-    socket.emit('create-room', { subMode: selectedLobbySubMode });
+    if (requireNickname()) send('create-room', { subMode: selectedLobbySubMode });
   });
-
-  $('#btn-join-room').addEventListener('click', () => {
-    const code = $('#input-room-code').value.trim();
-    if (code) socket.emit('join-room', { roomId: code });
-  });
-
   $('#btn-start-host').addEventListener('click', () => {
-    socket.emit('start-game-host');
+    if (!canSend()) return;
+    if (phoneLayout.matches) {
+      pendingHostStart = true;
+      if (selectedLobbySubMode === 'perm5') {
+        prepareGuessEntry('perm5', playerLabel(playerNumber));
+      } else {
+        showSecretEntry(true);
+      }
+    }
+    socket.timeout(5000).emit('start-game-host', (error, response) => {
+      if (!error && response?.ok) return;
+      if (mode !== '2p' || (!pendingHostStart && !$('#lobby-screen').classList.contains('active'))) return;
+      if (pendingHostStart) {
+        pendingHostStart = false;
+        showScreen('lobby-screen');
+      }
+      showError('#lobby-error', response?.message || 'Chưa nhận được xác nhận bắt đầu. Hãy thử lại.');
+    });
+  });
+  $('#join-form').addEventListener('submit', event => {
+    event.preventDefault();
+    if (!requireNickname()) return;
+    const roomId = $('#input-room-code').value.trim();
+    if (!roomId) return showFieldError('#input-room-code', '#lobby-error', 'Nhập mã phòng gồm 5 ký tự.');
+    send('join-room', { roomId });
   });
 
-  $('#input-room-code').addEventListener('keydown', (e) => {
-    if (e.key === 'Enter') $('#btn-join-room').click();
-  });
-
-  // ===== SECRET =====
-  setupDigitInputs($('#secret-inputs'), false);
-  $('#btn-set-secret').addEventListener('click', () => {
+  setupDigitInputs($('#secret-inputs'));
+  $('#secret-form').addEventListener('submit', event => {
+    event.preventDefault();
+    const button = $('#btn-set-secret');
+    if (button.disabled || $('#secret-code').readOnly) return;
     const secret = getDigitValue($('#secret-inputs'));
-    if (!/^\d{4}$/.test(secret)) return showError('#secret-error', 'Nhập đủ 4 chữ số');
-    socket.emit('set-secret', { secret });
-  });
-
-  // ===== GAME =====
-  $('#btn-guess').addEventListener('click', () => {
-    if (!gameActive || isSubmitting) return;
-    const guess = getDigitValue($('#guess-inputs'));
-    const isPerm = activeSubMode === 'perm5';
-    if (isPerm) {
-      if (!/^[1-5]{5}$/.test(guess) || new Set(guess).size !== 5) {
-        return showError('#guess-error', 'Hoán vị 5 số phải gồm 5 chữ số KHÁC NHAU từ 1 đến 5 (VD: 12345)');
+    if (!/^\d{4}$/.test(secret)) return showFieldError('#secret-code', '#secret-error', 'Nhập đủ 4 chữ số.');
+    if (!canSend()) return;
+    hideError('#secret-error');
+    setButtonPending(button, true);
+    socket.timeout(5000).emit('set-secret', { secret }, (error, response) => {
+      if (!$('#secret-screen').classList.contains('active')) return;
+      if (error || !response?.ok) {
+        setButtonPending(button, false);
+        showError('#secret-error', response?.message || 'Chưa nhận được xác nhận từ máy chủ.');
       }
-    } else {
-      if (!/^\d{4}$/.test(guess)) {
-        return showError('#guess-error', 'Nhập đủ 4 chữ số (0-9)');
-      }
-    }
-    hideError('#guess-error');
-
-    isSubmitting = true;
-    socket.emit(mode === '1p' ? 'guess-1p' : 'guess-2p', { guess });
-    clearDigitInputs($('#guess-inputs'));
-
-    setTimeout(() => { isSubmitting = false; }, 300);
+    });
   });
-
+  $('#btn-back-secret').addEventListener('click', () => {
+    if (confirm('Thoát trò chơi?')) leaveGame();
+  });
   $('#btn-back-game').addEventListener('click', () => {
-    if (confirm('Thoát trò chơi?')) {
-      socket.emit('leave-room');
-      resetGame();
-      showScreen('menu-screen');
+    if (confirm('Thoát trò chơi?')) leaveGame();
+  });
+  $('#btn-play-again').addEventListener('click', leaveGame);
+  $('#btn-rematch').addEventListener('click', () => {
+    if (!canSend()) return;
+    socket.timeout(5000).emit('return-to-room', (error, response) => {
+      if ((error || !response?.ok) && $('#result-screen').classList.contains('active')) {
+        showError('#result-error', response?.message || 'Chưa thể về sảnh. Hãy thử lại.');
+      }
+    });
+  });
+  $('#room-mode').addEventListener('change', event => send('change-room-submode', { subMode: event.target.value }));
+
+
+  $('#guess-form').addEventListener('submit', event => {
+    event.preventDefault();
+    if (!gameActive || pendingGuess || (mode === '2p' && !isMyTurn)) return;
+
+    const guess = getDigitValue($('#guess-inputs'));
+    if (activeSubMode === 'perm5') {
+      if (!/^[1-5]{5}$/.test(guess) || new Set(guess).size !== 5) {
+        return showFieldError('#guess-code', '#guess-error', 'Nhập đủ 5 chữ số khác nhau từ 1 đến 5.');
+      }
+    } else if (!/^\d{4}$/.test(guess)) {
+      return showFieldError('#guess-code', '#guess-error', 'Nhập đủ 4 chữ số (0–9).');
     }
+    if (!canSend()) return;
+
+    hideError('#guess-error');
+    const submission = { guess, turnId };
+    pendingGuess = submission;
+    setButtonPending($('#btn-guess'), true);
+    socket.timeout(5000).emit(mode === '1p' ? 'guess-1p' : 'guess-2p', submission, (error, response) => {
+      if (pendingGuess !== submission) return;
+      pendingGuess = null;
+      setButtonPending($('#btn-guess'), false);
+      if (!gameActive) $('#btn-guess').disabled = true;
+      if (error || !response?.ok) {
+        showError('#guess-error', response?.message || 'Chưa nhận được xác nhận từ máy chủ.');
+        return;
+      }
+      const input = $('#guess-inputs .hidden-real-input');
+      if (input.value === guess) clearDigitInputs($('#guess-inputs'));
+    });
+    if (mode === '1p') focusCode($('#guess-code'));
   });
 
-  // ===== RESULT =====
-  $('#btn-play-again').addEventListener('click', () => {
-    socket.emit('leave-room');
-    resetGame();
-    showScreen('menu-screen');
-  });
-
-  // ===== SOCKET: 1P =====
-  socket.on('game-started-1p', (data) => {
-    playerGuesses[1] = []; gameActive = true; currentRound = 1; isSubmitting = false;
-    activeSubMode = data.subMode || selectedSubMode;
-    maxAttempts = data.max || (activeSubMode === 'wordle' ? 4 : 99);
+  function startGame(data, label, preparing = false, showGameScreen = true) {
+    clearTimeout(resultTimer);
+    const sameScreen = $('#game-screen').classList.contains('active');
+    gameActive = !preparing;
+    pendingGuess = null;
+    currentRound = data.round ?? 1;
+    activeSubMode = data.subMode;
+    maxAttempts = data.max;
+    playerGuesses = {};
+    sharedGuesses = 0;
 
     setupDigitInputs($('#guess-inputs'), activeSubMode === 'perm5');
+    if (!sameScreen || preparing) clearDigitInputs($('#guess-inputs'));
+    hideError('#guess-error');
+    setButtonPending($('#btn-guess'), false);
+    if (preparing) $('#btn-guess').disabled = true;
+    $('#guess-instruction').textContent = activeSubMode === 'perm5' ? 'Nhập các số từ 1 đến 5, mỗi số một lần' : 'Nhập 4 chữ số';
+    setEmptyBoard($('#grid-1p'), 'Dự đoán đầu tiên sẽ xuất hiện ở đây.');
+    const roster = $('#turn-roster');
+    roster.replaceChildren();
+    roster.classList.toggle('hidden', mode !== '2p' || activeSubMode !== 'perm5' || preparing);
+    $('#submode-label').textContent = modeTitles[activeSubMode];
+    $('#game-clue-help').textContent = boardHints[activeSubMode];
+    $('#mode-label').textContent = label;
+    hide($('#turn-status'));
 
-    showScreen('game-screen');
-    show($('#board-1p')); hide($('#board-multi'));
+    const singleBoard = mode === '1p' || activeSubMode === 'perm5';
+    $('#board-1p').classList.toggle('hidden', !singleBoard);
+    $('#board-multi').classList.toggle('hidden', singleBoard);
+    if (!singleBoard) buildMultiPlayerBoards(data.players);
+    if (!sameScreen && showGameScreen) showScreen('game-screen');
+  }
 
-    const modeTitles = { wordle: 'Decoder 4D', highlow: 'HighLow Clash', perm5: 'PermuRush' };
-    $('#submode-label').textContent = modeTitles[activeSubMode] || 'Giải mã';
-    $('#mode-label').textContent = 'Chơi đơn';
+  socket.on('game-started-1p', data => {
+    if (mode !== '1p') return;
+    startGame(data, 'Chơi đơn');
+    hide($('#turn-indicator'));
+    show($('#guess-form'));
     updateRoundLabel();
-
-    renderGrid($('#grid-1p'), playerGuesses[1], maxAttempts, activeSubMode, false);
-    hide($('#turn-indicator')); show($('#guess-form'));
-    clearDigitInputs($('#guess-inputs'));
+    focusCode($('#guess-code'));
   });
 
-  socket.on('guess-result-1p', (data) => {
-    playerGuesses[1].push({ guess: data.guess, result: data.result });
-    currentRound = data.attemptsUsed;
-    maxAttempts = data.maxAttempts || maxAttempts;
-    activeSubMode = data.subMode || activeSubMode;
-
+  socket.on('guess-result-1p', data => {
+    if (mode !== '1p' || !gameActive) return;
+    appendGuess($('#grid-1p'), data.guess, data.result, data.attemptsUsed);
+    currentRound = data.attemptsUsed + (data.gameOver ? 0 : 1);
     updateRoundLabel();
-    renderGrid($('#grid-1p'), playerGuesses[1], maxAttempts, activeSubMode, false);
-
     if (data.gameOver) {
-      gameActive = false;
-      setTimeout(() => showResult(
+      queueResult(
         data.won ? 'win' : 'lose',
-        data.won ? `Giải mã thành công sau ${data.attemptsUsed} lượt!` : 'Hết lượt! Không giải được mật mã.',
+        data.won ? 'Giải mã thành công sau ' + data.attemptsUsed + ' lượt!' : 'Hết lượt! Bạn chưa giải được mật mã.',
         [{ label: 'Mật mã bí mật', number: data.secret }]
-      ), 700);
+      );
     }
   });
 
-  // ===== SOCKET: 2P - 4P MATCHMAKING & LOBBY =====
-  socket.on('searching-match', () => {
-    hide($('#lobby-options'));
-    show($('#matchmaking-info'));
-    const modeTitles = { wordle: 'Decoder 4D (Tối đa 2 người)', highlow: 'HighLow Clash (Tối đa 2 người)', perm5: 'PermuRush (2-4 người - Bảng chung)' };
-    $('#matchmaking-submode-display').textContent = `Luật: ${modeTitles[selectedLobbySubMode]}`;
-  });
+  function kickButton(player, roomId, errorSelector) {
+    const name = playerLabel(player.number);
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'btn btn-outline kick-player';
+    button.setAttribute('aria-label', 'Mời ' + name + ' rời phòng');
+    button.textContent = 'Mời rời';
+    let confirmTimer = null;
+    function resetConfirm() {
+      clearTimeout(confirmTimer);
+      delete button.dataset.confirm;
+      button.textContent = 'Mời rời';
+      button.setAttribute('aria-label', 'Mời ' + name + ' rời phòng');
+    }
+    button.addEventListener('click', () => {
+      if (!canSend()) return;
+      if (button.dataset.confirm !== 'true') {
+        button.dataset.confirm = 'true';
+        button.textContent = 'Xác nhận?';
+        button.setAttribute('aria-label', 'Xác nhận mời ' + name + ' rời phòng');
+        confirmTimer = setTimeout(resetConfirm, 3000);
+        return;
+      }
+      clearTimeout(confirmTimer);
+      button.disabled = true;
+      socket.timeout(5000).emit('kick-player', { roomId, playerId: player.id }, (error, response) => {
+        if (!error && response?.ok) return;
+        button.disabled = false;
+        resetConfirm();
+        if (button.isConnected) showError(errorSelector, response?.message || 'Chưa thể mời người chơi rời phòng. Hãy thử lại.');
+      });
+    });
+    return button;
+  }
 
-  socket.on('match-cancelled', () => {
-    show($('#lobby-options'));
-    hide($('#matchmaking-info'));
-  });
-
-  socket.on('room-updated', (data) => {
-    roomId = data.roomId;
-    activeSubMode = data.subMode;
+  function renderLobby(data) {
+    if (mode !== '2p') return;
+    clearTimeout(resultTimer);
+    inRoom = true;
+    gameActive = false;
+    stopTurnTimer();
+    roomPlayers = data.players;
     selectedLobbySubMode = data.subMode;
-    maxAttempts = data.max;
+    if (!$('#lobby-screen').classList.contains('active')) showScreen('lobby-screen');
+    hideError('#lobby-error');
     playerNumber = data.playerNumber;
-    isHost = data.isHost;
-    roomPlayers = data.players || [];
+    hide($('#lobby-options'));
+    show($('#room-info'));
+    const code = $('#room-code-display');
+    if (code.textContent !== data.roomId) {
+      hide($('#invite-fallback'));
+      $('#invite-status').textContent = '';
+    }
+    code.textContent = data.roomId;
+    const url = new URL(window.location.href);
+    if (url.searchParams.has('room')) {
+      url.searchParams.delete('room');
+      window.history.replaceState(null, '', url);
+    }
+    $('#room-submode-display').textContent = modeTitles[data.subMode] + ' · ' +
+      (data.isPublic ? 'Phòng ghép ngẫu nhiên' : 'Phòng riêng') +
+      ' (' + data.players.length + '/' + data.capacity + ' người)';
 
-    hide($('#lobby-options')); hide($('#matchmaking-info')); show($('#room-info'));
-    $('#room-code-display').textContent = data.roomId;
-
-    const modeTitles = {
-      wordle: 'Luật: Decoder 4D (Phòng tối đa 2 người)',
-      highlow: 'Luật: HighLow Clash (Phòng tối đa 2 người)',
-      perm5: 'Luật: PermuRush (Phòng 2-4 người)'
-    };
-    $('#room-submode-display').textContent = modeTitles[activeSubMode];
-
-    const listBox = $('#players-list-box');
-    listBox.innerHTML = '';
-    roomPlayers.forEach(p => {
-      const div = document.createElement('div');
-      div.className = `player-badge-item ${p.number === playerNumber ? 'is-me' : ''}`;
-      div.innerHTML = `
-        <span><i class="fa-solid fa-user" style="margin-right: 6px;"></i>Người chơi ${p.number} ${p.number === playerNumber ? '(Bạn)' : ''}</span>
-        ${p.isHost ? '<span class="player-host-tag"><i class="fa-solid fa-crown"></i> Chủ phòng</span>' : ''}
-      `;
-      listBox.appendChild(div);
+    const list = $('#players-list-box');
+    list.replaceChildren();
+    data.players.forEach(player => {
+      const item = document.createElement('li');
+      item.className = 'player-badge-item';
+      const self = player.number === playerNumber;
+      item.classList.toggle('is-me', self);
+      const name = document.createElement('span');
+      name.textContent = playerLabel(player.number) + (self ? ' (Bạn)' : '') + ' · ' + player.wins + ' thắng' + (!player.connected ? ' · Đang kết nối lại…' : data.phase === 'finished' && !player.returned ? ' · Đang xem kết quả' : '');
+      item.appendChild(name);
+      if (player.isHost) {
+        const tag = document.createElement('span');
+        tag.className = 'player-host-tag';
+        tag.textContent = 'Chủ phòng';
+        item.appendChild(tag);
+      } else if (data.isHost && !self) {
+        item.appendChild(kickButton(player, data.roomId, '#lobby-error'));
+      }
+      list.appendChild(item);
     });
 
-    if (isHost) {
-      show($('#host-controls'));
-      hide($('#waiting-host-start'));
-      $('#btn-start-host').disabled = !data.canStart;
-      if (activeSubMode === 'perm5') {
-        $('#btn-start-host').innerHTML = data.canStart
-          ? `<i class="fa-solid fa-rocket"></i> Bắt đầu game (${roomPlayers.length} người)`
-          : `<i class="fa-solid fa-users"></i> Cần 2-4 người để bắt đầu`;
-      } else {
-        $('#btn-start-host').innerHTML = data.canStart
-          ? `<i class="fa-solid fa-rocket"></i> Bắt đầu game (2 người)`
-          : `<i class="fa-solid fa-users"></i> Chế độ này cần ĐÚNG 2 người (${roomPlayers.length}/2)`;
-      }
-    } else {
-      hide($('#host-controls'));
-      show($('#waiting-host-start'));
+    $('#room-mode-field').classList.toggle('hidden', !data.isHost || Boolean(data.isPublic));
+    $('#room-mode').value = data.subMode;
+    $('#room-mode').disabled = data.phase !== 'waiting';
+    $('#host-controls').classList.toggle('hidden', !data.isHost);
+    $('#waiting-host-start').classList.toggle('hidden', data.isHost);
+    const start = $('#btn-start-host');
+    start.disabled = !data.canStart;
+    start.textContent = data.canStart ? 'Bắt đầu (' + data.players.length + ' người)' : 'Bắt đầu';
+    const notice = data.phase === 'finished' ? 'Đang chờ mọi người xem xong kết quả.' :
+      data.players.some(player => !player.connected) ? 'Đang chờ người chơi kết nối lại…' :
+      data.notice ||
+      (data.players.length < 2
+        ? (data.isPublic ? 'Đang chờ người chơi khác ghép vào (' + data.players.length + '/' + data.capacity + '). Cần ít nhất 2 người để bắt đầu.' : 'Cần ít nhất 2 người để bắt đầu.')
+        : (data.isPublic && data.players.length < data.capacity
+          ? 'Phòng ghép ngẫu nhiên (' + data.players.length + '/' + data.capacity + '). ' + (data.isHost ? 'Bạn có thể bắt đầu ngay hoặc chờ thêm người.' : 'Đang chờ chủ phòng bắt đầu hoặc thêm người chơi…')
+          : ''));
+    $('#lobby-notice').textContent = notice;
+    $('#lobby-notice').classList.toggle('hidden', !notice);
+  }
+  socket.on('room-updated', renderLobby);
+
+  socket.on('your-info', data => {
+    if (mode === '2p') { playerNumber = data.playerNumber; inRoom = true; }
+  });
+  function showSecretEntry(preparing = false) {
+    if (!$('#secret-screen').classList.contains('active')) {
+      clearDigitInputs($('#secret-inputs'));
+      showScreen('secret-screen');
     }
+    hideError('#secret-error');
+    hide($('#waiting-secret'));
+    const input = $('#secret-inputs .hidden-real-input');
+    input.readOnly = false;
+    const button = $('#btn-set-secret');
+    setButtonPending(button, false);
+    button.disabled = preparing;
+    show(button);
+    focusCode(input);
+  }
+  socket.on('room-ready', () => {
+    if (mode !== '2p') return;
+    pendingHostStart = false;
+    showSecretEntry();
+  });
+  socket.on('secret-set', () => {
+    if (!$('#secret-screen').classList.contains('active')) return;
+    $('#secret-inputs .hidden-real-input').readOnly = true;
+    setButtonPending($('#btn-set-secret'), false);
+    hide($('#btn-set-secret'));
+    show($('#waiting-secret'));
+    $('#waiting-secret').focus();
   });
 
-  socket.on('your-info', (data) => {
-    playerNumber = data.playerNumber;
-    activeSubMode = data.subMode || activeSubMode;
-    maxAttempts = data.max || maxAttempts;
+  socket.on('game-started-2p', data => {
+    if (mode !== '2p') return;
+    inRoom = true;
+    roomPlayers = data.players;
+    const keepDraft = pendingHostStart && $('#game-screen').classList.contains('active');
+    pendingHostStart = false;
+    startGame(data, playerLabel(playerNumber));
+    updateTurn(data, keepDraft);
   });
 
-  socket.on('room-ready', (data) => {
-    if (data) {
-      activeSubMode = data.subMode || activeSubMode;
-      maxAttempts = data.max || maxAttempts;
-    }
-    showScreen('secret-screen');
-    clearDigitInputs($('#secret-inputs'));
-    hide($('#waiting-secret')); show($('#btn-set-secret'));
-    setTimeout(() => {
-      const inp = $('#secret-inputs .hidden-real-input');
-      if (inp) inp.focus();
-    }, 100);
-  });
-
-  socket.on('secret-set', () => { hide($('#btn-set-secret')); show($('#waiting-secret')); });
-
-  socket.on('game-started-2p', (data) => {
-    playerGuesses = {};
-    sharedGuesses = [];
-    gameActive = true; isSubmitting = false;
-    currentRound = data.round || 1;
-    currentTurnNumber = data.currentTurn || 1;
-    activeSubMode = data.subMode || activeSubMode;
-    maxAttempts = data.max || maxAttempts;
-    roomPlayers = data.players || [{ number: 1 }, { number: 2 }];
-    isMyTurn = (playerNumber === currentTurnNumber);
-
-    setupDigitInputs($('#guess-inputs'), activeSubMode === 'perm5');
-
-    showScreen('game-screen');
-
-    const isSharedBoard = (activeSubMode === 'perm5');
-    if (isSharedBoard) {
-      show($('#board-1p')); hide($('#board-multi'));
-      renderGrid($('#grid-1p'), sharedGuesses, maxAttempts, activeSubMode, true);
-    } else {
-      hide($('#board-1p')); show($('#board-multi'));
-      buildMultiPlayerBoards(roomPlayers, activeSubMode, maxAttempts);
-    }
-
-    const modeTitles = { wordle: 'Decoder 4D', highlow: 'HighLow Clash', perm5: 'PermuRush' };
-    $('#submode-label').textContent = modeTitles[activeSubMode];
-    $('#mode-label').textContent = `Người chơi ${playerNumber}`;
-    updateRoundLabel();
-
-    updateTurnUI();
-    clearDigitInputs($('#guess-inputs'));
-    startTurnTimer(data.turnDuration || 30);
-  });
-
-  socket.on('guess-broadcast-2p', (data) => {
-    const pNum = data.playerNumber;
+  function renderRoomGuess(data) {
+    if (mode !== '2p' || !gameActive) return;
+    const player = data.playerNumber;
     if (activeSubMode === 'perm5') {
-      sharedGuesses.push({ playerNumber: pNum, guess: data.guess, result: data.result });
-      renderGrid($('#grid-1p'), sharedGuesses, maxAttempts, activeSubMode, true);
+      sharedGuesses++;
+      appendGuess($('#grid-1p'), data.guess, data.result, sharedGuesses, player, data.nickname);
+      updateRoundLabel();
     } else {
-      playerGuesses[pNum] = playerGuesses[pNum] || [];
-      playerGuesses[pNum].push({ guess: data.guess, result: data.result });
-      const gridEl = $(`#grid-p${pNum}`);
-      if (gridEl) {
-        renderGrid(gridEl, playerGuesses[pNum], maxAttempts, activeSubMode, false);
-      }
+      playerGuesses[player]++;
+      appendGuess($('#grid-p' + player), data.guess, data.result, playerGuesses[player]);
     }
-  });
+  }
+  socket.on('guess-broadcast-2p', renderRoomGuess);
 
-  socket.on('turn-update', (data) => {
+  function renderTurnRoster(currentTurn) {
+    const roster = $('#turn-roster');
+    if (roster.classList.contains('hidden')) return;
+    roster.replaceChildren(...roomPlayers.map(player => {
+      const entry = document.createElement('li');
+      entry.className = 'roster-player p' + player.number;
+      if (player.number === currentTurn) entry.setAttribute('aria-current', 'step');
+      const name = document.createElement('span');
+      name.className = 'roster-name';
+      name.textContent = playerLabel(player.number);
+      const status = document.createElement('span');
+      status.textContent = [
+        player.number === playerNumber ? 'Bạn' : '',
+        player.isHost ? 'Chủ phòng' : '',
+        player.number === currentTurn ? 'Đến lượt' : '',
+        !player.connected ? 'Mất kết nối' : ''
+      ].filter(Boolean).join(' · ');
+      entry.append(name);
+      if (status.textContent) entry.append(status);
+      return entry;
+    }));
+  }
+
+  function updateTurn(data, keepDraft = false) {
+    if (data.players) roomPlayers = data.players;
     currentRound = data.round;
-    currentTurnNumber = data.currentTurn;
-    isMyTurn = (playerNumber === currentTurnNumber);
-
+    isMyTurn = playerNumber === data.currentTurn;
+    turnId = data.turnId;
+    renderTurnRoster(data.currentTurn);
     updateRoundLabel();
-    updateTurnUI();
-    if (isMyTurn) clearDigitInputs($('#guess-inputs'));
-    startTurnTimer(data.turnDuration || 30);
-  });
-
-  socket.on('turn-timeout-notice', (data) => {
-    showError('#guess-error', data.message || 'Hết thời gian lượt!');
-  });
-
-  socket.on('game-over-2p', (data) => {
-    gameActive = false;
-    stopTurnTimer();
-    const secrets = [];
-    if (data.secrets) {
-      if (data.secrets.secret) {
-        secrets.push({ label: 'Mật mã hoán vị Target', number: data.secrets.secret });
-      } else {
-        Object.keys(data.secrets).forEach(k => {
-          const num = k.replace('player', '');
-          secrets.push({ label: `Số của Người chơi ${num}`, number: data.secrets[k] });
-        });
-      }
+    $$('.board-label').forEach(label => label.classList.toggle('active-turn', label.id === 'board-label-p' + data.currentTurn));
+    $('#turn-indicator-text').textContent = isMyTurn ? 'Đến lượt bạn' : 'Lượt của ' + playerLabel(data.currentTurn);
+    $('#turn-status').classList.toggle('hidden', !isMyTurn);
+    const turnIndicator = $('#turn-indicator');
+    const guessForm = $('#guess-form');
+    const hadGuessFocus = guessForm.contains(document.activeElement);
+    turnIndicator.classList.toggle('hidden', isMyTurn);
+    guessForm.classList.toggle('hidden', !isMyTurn);
+    if (isMyTurn) {
+      if (!keepDraft) clearDigitInputs($('#guess-inputs'));
+      focusCode($('#guess-code'));
+    } else if (hadGuessFocus) {
+      turnIndicator.focus();
     }
-
-    let type, msg;
-    if (data.result === 'win') {
-      type = 'win';
-      msg = 'Chúc mừng! Bạn đã chiến thắng trận đấu!';
-    } else if (data.result === 'draw') {
-      type = 'draw';
-      msg = 'HÒA! Cả 2 người chơi đều đoán đúng mật mã trong cùng một lượt!';
-    } else if (data.result === 'lose') {
-      type = 'lose';
-      msg = data.winnerNumber
-        ? `Người chơi ${data.winnerNumber} đã đoán chính xác và giành chiến thắng!`
-        : 'Bạn đã thất bại trong trận đấu này!';
-    } else {
-      type = 'draw';
-      msg = 'Hết lượt! Cả hai người chơi đều không tìm ra mật mã!';
-    }
-    setTimeout(() => showResult(type, msg, secrets), 700);
-  });
-
-  socket.on('opponent-disconnected', () => {
-    gameActive = false;
-    stopTurnTimer();
-    alert('Có người chơi đã ngắt kết nối!');
-    resetGame(); showScreen('menu-screen');
-  });
-
-  socket.on('host-left-room', (data) => {
-    gameActive = false;
-    stopTurnTimer();
-    alert(data && data.message ? data.message : 'Chủ phòng đã thoát, phòng đã bị hủy!');
-    resetGame(); showScreen('menu-screen');
-  });
-
-  socket.on('error-msg', (data) => showError('#lobby-error', data.message));
-
-  // ===== HELPERS =====
-  function updateRoundLabel() {
-    if (activeSubMode === 'perm5') {
-      const totalCount = mode === '1p' ? (playerGuesses[1] ? playerGuesses[1].length : 0) : sharedGuesses.length;
-      $('#round-label').textContent = `Lượt ${totalCount} • Không giới hạn`;
-    } else {
-      const left = maxAttempts - currentRound + 1;
-      $('#round-label').textContent = `Lượt ${currentRound} / ${maxAttempts}`;
+    startTurnTimer(data.turnDuration);
+    if (data.paused) {
+      stopTurnTimer();
+      hide(guessForm);
+      show(turnIndicator);
+      $('#turn-status').classList.add('hidden');
+      const missing = roomPlayers.filter(player => !player.connected).map(player => playerLabel(player.number));
+      $('#turn-indicator-text').textContent = 'Tạm dừng. Đang chờ ' + missing.join(', ') + ' kết nối lại…';
     }
   }
 
-  function updateTurnUI() {
-    $$('.board-label').forEach(l => l.classList.remove('active-turn'));
-    const activeLbl = $(`#board-label-p${currentTurnNumber}`);
-    if (activeLbl) activeLbl.classList.add('active-turn');
-
-    if (isMyTurn) {
-      hide($('#turn-indicator')); show($('#guess-form'));
-      setTimeout(() => {
-        const inp = $('#guess-inputs .hidden-real-input');
-        if (inp) inp.focus();
-      }, 100);
-    } else {
-      show($('#turn-indicator')); hide($('#guess-form'));
-      $('#turn-indicator-text').textContent = `Lượt của Người chơi ${currentTurnNumber}`;
+  socket.on('turn-update', data => {
+    if (mode === '2p' && gameActive) updateTurn(data);
+  });
+  socket.on('turn-timeout-notice', ({ playerNumber: previousPlayer }) => {
+    if (mode === '2p' && gameActive) {
+      showError('#guess-error', previousPlayer === playerNumber
+        ? 'Bạn đã hết thời gian đoán.'
+        : playerLabel(previousPlayer) + ' đã hết thời gian đoán.', 3500);
     }
+  });
+  function showRoomResult(data, immediate = false) {
+    if (mode !== '2p' || !gameActive) return;
+    renderScores(data.players || roomPlayers);
+    const secrets = data.subMode === 'perm5'
+      ? [{ label: 'Mật mã bí mật', number: data.secrets.secret }]
+      : [
+          { label: 'Mật mã của ' + playerLabel(1), number: data.secrets.player1 },
+          { label: 'Mật mã của ' + playerLabel(2), number: data.secrets.player2 }
+        ];
+    const messages = {
+      win: 'Bạn đã chiến thắng!',
+      lose: playerLabel(data.winnerNumber) + ' giành chiến thắng.',
+      draw: 'Cả hai người chơi đoán đúng trong cùng một vòng.',
+      'both-lose': 'Hết lượt! Cả hai người chơi đều chưa tìm ra mật mã.'
+    };
+    queueResult(data.result, messages[data.result], secrets, immediate);
+  }
+  socket.on('game-over-2p', showRoomResult);
+
+  function endSession(message) {
+    if (!mode) return;
+    returnToMenu();
+    showError('#session-notice', message, 8000);
+  }
+  socket.on('opponent-disconnected', () => endSession('Một người chơi đã rời phòng. Trận đấu đã đóng.'));
+  socket.on('host-left-room', data => endSession(data.message));
+  socket.on('room-closed', data => endSession(data.message));
+  socket.on('room-kicked', data => endSession(data.message));
+  socket.on('error-msg', data => {
+    if (mode !== '2p') {
+      showError('#session-notice', data.message, 5000);
+      return;
+    }
+    if (pendingHostStart) {
+      pendingHostStart = false;
+      showScreen('lobby-screen');
+    }
+    $('#room-mode').value = selectedLobbySubMode;
+    showError('#lobby-error', data.message);
+  });
+  function setConnection(state, label) {
+    const connection = $('#connection-state');
+    connection.dataset.state = state;
+    connection.textContent = label;
+  }
+  socket.on('disconnect', () => {
+    setConnection('offline', 'Mất kết nối');
+    pendingGuess = null;
+    if (mode === '2p' && inRoom) {
+      stopTurnTimer();
+      hide($('#guess-form'));
+      show($('#turn-indicator'));
+      $('#turn-indicator-text').textContent = 'Mất mạng. Đang thử kết nối lại, phòng được giữ tối đa 30 giây…';
+      showError('#session-notice', 'Đang kết nối lại. Phòng được giữ tối đa 30 giây.');
+    } else if (mode) endSession('Mất kết nối. Hãy bắt đầu ván mới khi kết nối trở lại.');
+  });
+  socket.on('connect_error', error => {
+    setConnection('offline', 'Mất kết nối');
+    if (error.data?.code !== 'SESSION_IN_USE') return;
+    // A reload can reconnect before the previous transport has finished closing.
+    if (sessionConflictRetries < 5) {
+      sessionConflictRetries++;
+      setTimeout(() => { if (!socket.connected) socket.connect(); }, 500);
+    } else {
+      showError('#session-notice', error.message);
+    }
+  });
+  socket.on('connect', () => {
+    sessionConflictRetries = 0;
+    setConnection('online', 'Đã kết nối');
+    saveNickname();
+  });
+  socket.on('session-token', data => {
+    sessionToken = data.token;
+    try { sessionStorage.setItem('cc-session', sessionToken); } catch {}
+  });
+  socket.on('session-ended', () => {
+    if (inRoom) endSession('Phiên cũ đã kết thúc. Hãy tạo hoặc vào phòng mới.');
+  });
+  socket.on('room-presence', data => {
+    roomPlayers = data.players;
+    if (mode !== '2p' || !inRoom) return;
+    if (gameActive) {
+      updateTurn(data, isMyTurn && playerNumber === data.currentTurn);
+      if (data.departed) {
+        const name = data.departed.nickname || playerLabel(data.departed.playerNumber);
+        showError('#guess-error', name + ' đã rời phòng.' + (data.paused ? '' : ' Ván tiếp tục.'), 3500);
+      }
+    }
+    else if ($('#secret-screen').classList.contains('active')) {
+      const waiting = data.players.some(player => !player.connected);
+      $('#btn-set-secret').disabled = waiting;
+      showError('#secret-error', waiting ? 'Đang chờ người chơi kết nối lại…' : '');
+    }
+  });
+  socket.on('session-restored', data => {
+    hideError('#session-notice');
+    mode = '2p';
+    inRoom = true;
+    playerNumber = data.playerNumber;
+    roomPlayers = data.players;
+    selectedLobbySubMode = data.subMode;
+    if (data.inLobby) {
+      renderLobby(data);
+    } else if (data.phase === 'setting') {
+      showSecretEntry();
+      if (data.secretSet) {
+        $('#secret-code').readOnly = true;
+        hide($('#btn-set-secret'));
+        show($('#waiting-secret'));
+      }
+    } else if (data.phase === 'finished') {
+      startGame(data, playerLabel(playerNumber), false, false);
+      for (const guess of data.history) renderRoomGuess(guess);
+      showRoomResult(data.result, true);
+    } else {
+      startGame(data, playerLabel(playerNumber));
+      for (const guess of data.history) renderRoomGuess(guess);
+      updateTurn(data, true);
+    }
+  });
+
+  function renderScores(players) {
+    roomPlayers = players;
+    const list = $('#session-scores');
+    list.replaceChildren();
+    for (const player of players) {
+      const item = document.createElement('li');
+      item.textContent = playerLabel(player.number) + ' · ' + player.wins + ' thắng';
+      list.appendChild(item);
+    }
+  }
+
+  function updateRoundLabel() {
+    $('#round-label').textContent = maxAttempts === null
+      ? 'Đã đoán ' + sharedGuesses + ' lần'
+      : 'Lượt ' + currentRound + ' / ' + maxAttempts;
+  }
+
+  function queueResult(type, message, secrets, immediate = false) {
+    gameActive = false;
+    $('#btn-guess').disabled = true;
+    stopTurnTimer();
+    if (immediate) showResult(type, message, secrets);
+    else resultTimer = setTimeout(() => showResult(type, message, secrets), 700);
   }
 
   function showResult(type, message, secrets) {
-    showScreen('result-screen');
-    const icons = {
-      win: '<i class="fa-solid fa-trophy" style="color: #facc15;"></i>',
-      lose: '<i class="fa-solid fa-face-frown" style="color: #f87171;"></i>',
-      draw: '<i class="fa-solid fa-handshake" style="color: #60a5fa;"></i>'
-    };
-    const titles = { win: 'Chiến thắng', lose: 'Thua cuộc', draw: 'Hòa trận' };
-    $('#result-icon').innerHTML = icons[type] || '<i class="fa-solid fa-flag-checkered"></i>';
-    $('#result-icon').className = 'result-emoji result-' + type;
-    $('#result-title').textContent = titles[type] || 'Kết thúc';
-    $('#result-message').textContent = message;
-
-    const box = $('#result-secrets');
-    box.innerHTML = '';
-    secrets.forEach(s => {
-      const div = document.createElement('div');
-      div.className = 'secret-reveal';
-      div.innerHTML = `<div class="secret-label">${s.label}</div><div class="secret-number">${s.number}</div>`;
-      box.appendChild(div);
+    const titles = { win: 'Chiến thắng', lose: 'Thua cuộc', draw: 'Hòa trận', 'both-lose': 'Hết lượt' };
+    const iconBox = $('#result-icon');
+    iconBox.className = 'result-emoji result-' + type;
+    iconBox.querySelectorAll('[data-result-icon]').forEach(icon => {
+      icon.classList.toggle('hidden', icon.dataset.resultIcon !== type);
     });
+    $('#result-title').textContent = titles[type];
+    $('#result-message').textContent = message;
+    const box = $('#result-secrets');
+    box.replaceChildren();
+    secrets.forEach(secret => {
+      const item = document.createElement('div');
+      item.className = 'secret-reveal';
+      const label = document.createElement('div');
+      label.className = 'secret-label';
+      label.textContent = secret.label;
+      const number = document.createElement('div');
+      number.className = 'secret-number';
+      number.textContent = secret.number;
+      item.append(label, number);
+      box.appendChild(item);
+    });
+    hideError('#result-error');
+    $('#btn-rematch').classList.toggle('hidden', mode !== '2p' || !inRoom);
+    $('#session-scores').classList.toggle('hidden', mode !== '2p');
+    showScreen('result-screen');
   }
 
-  function showError(sel, msg) {
-    const el = $(sel);
-    if (el) { el.textContent = msg; show(el); }
-    setTimeout(() => { if (el) hide(el); }, 3500);
+  function showError(selector, message, duration = 0) {
+    hideError(selector);
+    const element = $(selector);
+    element.textContent = message;
+    if (duration) errorTimers.set(selector, setTimeout(() => hideError(selector), duration));
   }
-  function hideError(sel) { const el = $(sel); if (el) hide(el); }
+
+  Object.entries(errorFields).forEach(([selector, field]) => {
+    $(field).addEventListener('input', () => {
+      if ($(field).hasAttribute('aria-invalid') || field === '#input-room-code') hideError(selector);
+    });
+  });
+
+  function showFieldError(field, selector, message) {
+    showError(selector, message);
+    const input = $(field);
+    input.setAttribute('aria-invalid', 'true');
+    focusCode(input);
+  }
+
+  function hideError(selector) {
+    clearTimeout(errorTimers.get(selector));
+    errorTimers.delete(selector);
+    $(selector).textContent = '';
+    if (errorFields[selector]) $(errorFields[selector]).removeAttribute('aria-invalid');
+  }
 
   function resetGame() {
+    clearTimeout(resultTimer);
     stopTurnTimer();
-    mode = null; playerNumber = null; isHost = false; roomPlayers = []; playerGuesses = {}; sharedGuesses = [];
-    isMyTurn = true; currentTurnNumber = 1; currentRound = 1; roomId = null; gameActive = false; isSubmitting = false;
-    show($('#lobby-options')); hide($('#room-info')); hide($('#matchmaking-info'));
-    $('#input-room-code').value = ''; hideError('#lobby-error');
-
-    $$('.submode-btn[data-lobby-mode]').forEach(b => {
-      b.style.pointerEvents = 'auto';
-      b.style.opacity = '1';
-    });
+    inRoom = false;
+    mode = null;
+    playerNumber = null;
+    gameActive = false;
+    pendingGuess = null;
+    pendingHostStart = false;
+    turnId = null;
+    show($('#lobby-options'));
+    hide($('#room-info'));
+    $('#input-room-code').value = '';
+    hide($('#invite-fallback'));
+    $('#invite-status').textContent = '';
+    hideError('#lobby-error');
+    hideError('#secret-error');
+    hideError('#guess-error');
   }
 
-  // ===== BRAND ANIMATION =====
-  const brandTiles = $$('.brand-tile');
-  function animateBrand() {
-    brandTiles.forEach(t => { t.textContent = Math.floor(Math.random() * 10); });
-  }
-  setInterval(animateBrand, 2500);
-  animateBrand();
 })();
