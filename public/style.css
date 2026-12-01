@@ -236,8 +236,8 @@ a { color: inherit; text-underline-offset: .2em; }
   font-weight: 735;
   text-align: center;
   line-height: 1.25;
-  transition: background-color 150ms ease, border-color 150ms ease, color 150ms ease;
 }
+.link-back { transition: background-color 150ms ease, border-color 150ms ease; }
 .btn { border: 1px solid transparent; }
 .btn-primary { background: var(--action); border-color: var(--action); color: var(--white); }
 .btn-primary:hover:not(:disabled) { background: var(--action-hover); border-color: var(--action-hover); }
@@ -565,7 +565,7 @@ label { display: block; margin-block-end: .4rem; font-weight: 650; }
 @media (max-width: 600px) { .brand-logo { inline-size: 170px; } }
 
 .nickname-field, #room-mode-field { display: grid; gap: 8px; margin-block: 0 20px; font-weight: 600; }
-#nickname, #room-mode { width: 100%; min-height: 48px; padding: 10px 12px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface); color: var(--ink); font: inherit; }
+#nickname, #room-mode { width: 100%; min-height: 48px; padding: 10px 12px; border: 1px solid var(--line-strong); border-radius: 8px; background: var(--surface); color: var(--ink); font: inherit; }
 #session-scores { text-align: left; list-style: none; padding: 0; }
 #session-scores li { padding: 8px; border-bottom: 1px solid var(--line); }
 #btn-rematch { margin-bottom: 12px; }

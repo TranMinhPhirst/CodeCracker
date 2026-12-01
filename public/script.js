@@ -22,6 +22,7 @@
   let playerNumber = null;
   let playerGuesses = {};
   let sharedGuesses = 0;
+  let historyLimit = Infinity;
   let isMyTurn = true;
   let currentRound = 1;
   let gameActive = false;
@@ -37,7 +38,9 @@
   function syncMatchViewport() {
     const viewport = window.visualViewport;
     const height = viewport?.scale === 1 ? viewport.height : window.innerHeight;
-    document.documentElement.classList.toggle('short-match-viewport', phoneLayout.matches && height < 480);
+    const shortMatchViewport = phoneLayout.matches && height < 480;
+    document.documentElement.classList.toggle('short-match-viewport', shortMatchViewport);
+    if (shortMatchViewport && document.activeElement?.id === 'guess-code') revealGuessForm();
   }
   phoneLayout.addEventListener('change', syncMatchViewport);
   window.visualViewport?.addEventListener('resize', syncMatchViewport);
@@ -296,11 +299,12 @@
     grid.removeAttribute('data-scrollable');
   }
 
-  function appendGuess(grid, guess, result, count, player, nickname) {
+  function appendGuess(grid, guess, result, count, player, nickname, limit = Infinity) {
     const nearEnd = grid.scrollHeight - grid.clientHeight - grid.scrollTop <= 12;
-    if (count === 1) grid.replaceChildren();
+    if (grid.firstElementChild?.classList.contains('board-empty')) grid.replaceChildren();
+    if (grid.childElementCount >= limit) grid.firstElementChild.remove();
     grid.appendChild(createGuessRow(guess, result, count, activeSubMode, player, nickname));
-    grid.toggleAttribute('data-scrollable', count > 4);
+    grid.toggleAttribute('data-scrollable', grid.childElementCount > 4);
     if (nearEnd) requestAnimationFrame(() => { grid.scrollTop = grid.scrollHeight; });
   }
 
@@ -313,6 +317,19 @@
 
   function focusCode(input) {
     if (document.activeElement !== input) input.focus();
+    if (input.id === 'guess-code') revealGuessForm();
+  }
+
+  function revealGuessForm() {
+    if (!document.documentElement.classList.contains('short-match-viewport')) return;
+    const form = $('#guess-form');
+    if (!form.getClientRects().length) return;
+    const { top, bottom } = form.getBoundingClientRect();
+    const viewport = window.visualViewport;
+    const visibleTop = viewport?.offsetTop ?? 0;
+    const visibleBottom = visibleTop + (viewport?.height ?? window.innerHeight);
+    if (bottom > visibleBottom) window.scrollBy(0, bottom - visibleBottom + 8);
+    else if (top < visibleTop) window.scrollBy(0, top - visibleTop - 8);
   }
 
   function buildMultiPlayerBoards(players) {
@@ -571,6 +588,7 @@
     maxAttempts = data.max;
     playerGuesses = {};
     sharedGuesses = 0;
+    historyLimit = data.historyLimit ?? Infinity;
 
     setupDigitInputs($('#guess-inputs'), activeSubMode === 'perm5');
     if (!sameScreen || preparing) clearDigitInputs($('#guess-inputs'));
@@ -622,21 +640,20 @@
     const button = document.createElement('button');
     button.type = 'button';
     button.className = 'btn btn-outline kick-player';
-    button.setAttribute('aria-label', 'Mời ' + name + ' rời phòng');
-    button.textContent = 'Mời rời';
     let confirmTimer = null;
     function resetConfirm() {
       clearTimeout(confirmTimer);
       delete button.dataset.confirm;
       button.textContent = 'Mời rời';
-      button.setAttribute('aria-label', 'Mời ' + name + ' rời phòng');
+      button.setAttribute('aria-label', 'Mời rời phòng, người chơi ' + name);
     }
+    resetConfirm();
     button.addEventListener('click', () => {
       if (!canSend()) return;
       if (button.dataset.confirm !== 'true') {
         button.dataset.confirm = 'true';
         button.textContent = 'Xác nhận?';
-        button.setAttribute('aria-label', 'Xác nhận mời ' + name + ' rời phòng');
+        button.setAttribute('aria-label', 'Xác nhận? Mời ' + name + ' rời phòng');
         confirmTimer = setTimeout(resetConfirm, 3000);
         return;
       }
@@ -768,8 +785,11 @@
     if (mode !== '2p' || !gameActive) return;
     const player = data.playerNumber;
     if (activeSubMode === 'perm5') {
-      sharedGuesses++;
-      appendGuess($('#grid-1p'), data.guess, data.result, sharedGuesses, player, data.nickname);
+      sharedGuesses = data.guessNumber ?? sharedGuesses + 1;
+      appendGuess($('#grid-1p'), data.guess, data.result, sharedGuesses, player, data.nickname, historyLimit);
+      if (sharedGuesses > historyLimit) {
+        $('#game-clue-help').textContent = boardHints.perm5 + ' Bảng hiển thị ' + historyLimit + ' dự đoán gần nhất.';
+      }
       updateRoundLabel();
     } else {
       playerGuesses[player]++;
@@ -809,27 +829,26 @@
     renderTurnRoster(data.currentTurn);
     updateRoundLabel();
     $$('.board-label').forEach(label => label.classList.toggle('active-turn', label.id === 'board-label-p' + data.currentTurn));
-    $('#turn-indicator-text').textContent = isMyTurn ? 'Đến lượt bạn' : 'Lượt của ' + playerLabel(data.currentTurn);
-    $('#turn-status').classList.toggle('hidden', !isMyTurn);
     const turnIndicator = $('#turn-indicator');
     const guessForm = $('#guess-form');
     const hadGuessFocus = guessForm.contains(document.activeElement);
-    turnIndicator.classList.toggle('hidden', isMyTurn);
-    guessForm.classList.toggle('hidden', !isMyTurn);
-    if (isMyTurn) {
+    const canGuess = isMyTurn && !data.paused;
+    if (data.paused) {
+      const missing = roomPlayers.filter(player => !player.connected).map(player => playerLabel(player.number));
+      $('#turn-indicator-text').textContent = 'Tạm dừng. Đang chờ ' + missing.join(', ') + ' kết nối lại…';
+      stopTurnTimer();
+    } else {
+      $('#turn-indicator-text').textContent = isMyTurn ? 'Đến lượt bạn' : 'Lượt của ' + playerLabel(data.currentTurn);
+      startTurnTimer(data.turnDuration);
+    }
+    $('#turn-status').classList.toggle('hidden', !canGuess);
+    turnIndicator.classList.toggle('hidden', canGuess);
+    guessForm.classList.toggle('hidden', !canGuess);
+    if (canGuess) {
       if (!keepDraft) clearDigitInputs($('#guess-inputs'));
       focusCode($('#guess-code'));
     } else if (hadGuessFocus) {
       turnIndicator.focus();
-    }
-    startTurnTimer(data.turnDuration);
-    if (data.paused) {
-      stopTurnTimer();
-      hide(guessForm);
-      show(turnIndicator);
-      $('#turn-status').classList.add('hidden');
-      const missing = roomPlayers.filter(player => !player.connected).map(player => playerLabel(player.number));
-      $('#turn-indicator-text').textContent = 'Tạm dừng. Đang chờ ' + missing.join(', ') + ' kết nối lại…';
     }
   }
 

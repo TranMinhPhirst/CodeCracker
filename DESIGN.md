@@ -6,7 +6,7 @@ Code Cracker mở đầu bằng một ván mẫu. Người chơi chọn chế đ
 
 Ở màn hình rộng, tiêu đề và ván mẫu nằm cạnh nhau. Trên điện thoại, phần chọn chế độ và nút chơi xuất hiện trước ván mẫu, để người chơi có thể vào trận ngay. Trong trận, lịch sử dự đoán đứng cạnh ô nhập ở màn hình rộng và xếp dọc ở màn hình nhỏ.
 
-Trên màn hình hẹp, sảnh xếp thao tác ghép trận và tạo phòng thành các hàng toàn chiều rộng. Mỗi bảng đoán hiện sẵn tối đa bốn lượt và chỉ cuộn từ lượt thứ năm. Bảng ưu tiên lượt mới nhất khi người chơi đang ở cuối lịch sử. Trang dùng bàn phím số của thiết bị cho đặt mật mã và dự đoán. Trang đưa tiêu điểm vào ô số khi có thể nhập. Nếu trình duyệt chờ thêm thao tác của người chơi, chạm vào dãy ô số để mở bàn phím.
+Trên màn hình hẹp, sảnh xếp thao tác ghép trận và tạo phòng thành các hàng toàn chiều rộng. Mỗi bảng đoán hiện sẵn tối đa bốn lượt và chỉ cuộn từ lượt thứ năm. Bảng ưu tiên lượt mới nhất khi người chơi đang ở cuối lịch sử. Trang dùng bàn phím số của thiết bị cho đặt mật mã và dự đoán. Trang đưa tiêu điểm vào ô số khi có thể nhập. Khi vùng nhìn thấp và ô dự đoán nhận tiêu điểm, trang cuộn đủ để thấy cả ô nhập và nút gửi. Nếu trình duyệt chờ thêm thao tác của người chơi, chạm vào dãy ô số để mở bàn phím.
 
 ## Màu sắc và chữ
 

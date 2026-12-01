@@ -693,3 +693,55 @@ test('enforces maxConnectionsPerIp', async t => {
   assert.ok(err instanceof Error);
   assert.match(err.message, /Quá nhiều kết nối/);
 });
+
+test('the configured browser origin applies to the Socket.IO handshake', async t => {
+  const siteOrigin = 'https://game.example.test';
+  const { url } = await fixture(t, { allowedOrigins: ['HTTPS://GAME.EXAMPLE.TEST:443/'] });
+  const handshake = url + '/socket.io/?EIO=4&transport=polling';
+  const accepted = await fetch(handshake, { headers: { Origin: siteOrigin } });
+  assert.equal(accepted.status, 200);
+  assert.equal(accepted.headers.get('access-control-allow-origin'), siteOrigin);
+  assert.equal(accepted.headers.get('access-control-allow-credentials'), 'true');
+  await accepted.text();
+
+  const rejected = await fetch(handshake, { headers: { Origin: 'https://other.example.test' } });
+  assert.equal(rejected.status, 403);
+  await rejected.text();
+});
+
+test('reconnect retains recent guesses and the total after reaching the history limit', async t => {
+  const { connect } = await fixture(t, { reconnectMs: 1000, maxRoomHistory: 2 });
+  const host = await connect(null, 'Chủ phòng');
+  const guest = await connect(null, 'Khách');
+  await startDuel(host, guest, '9999', '0001', 'highlow');
+  for (const player of [host, guest, host, guest]) {
+    const turnChanged = nextEvent(host, 'turn-update');
+    assert.deepEqual(await sendWithAck(player, 'guess-2p', { guess: '3333' }), { ok: true });
+    await turnChanged;
+  }
+
+  const guestLeft = nextEvent(host, 'room-presence');
+  guest.disconnect();
+  assert.equal((await guestLeft).paused, true);
+  const resumed = await connect(guest.sessionToken);
+  assert.deepEqual(resumed.restored.history.map(guess => guess.guessNumber), [3, 4]);
+  assert.equal(resumed.restored.historyLimit, 2);
+});
+
+test('keeps twelve concurrently active rooms and their results isolated', async t => {
+  const { connect } = await fixture(t);
+  const clients = await Promise.all(Array.from({ length: 24 }, (_, index) => connect(null, 'Người chơi ' + index)));
+  const guesses = Array.from({ length: 12 }, (_, index) => String(index).padStart(4, '0'));
+  await Promise.all(guesses.map(async (secret, index) => {
+    const [host, guest] = clients.slice(index * 2, index * 2 + 2);
+    const start = await startDuel(host, guest, '9999', secret, 'highlow');
+    const next = nextEvent(host, 'turn-update');
+    assert.deepEqual(await sendWithAck(host, 'guess-2p', { guess: secret, turnId: start.turnId }), { ok: true });
+    const turn = await next;
+    const result = nextEvent(host, 'game-over-2p');
+    assert.deepEqual(await sendWithAck(guest, 'guess-2p', { guess: secret, turnId: turn.turnId }), { ok: true });
+    const hostResult = await result;
+    assert.equal(hostResult.result, 'win');
+    assert.equal(hostResult.secrets.player2, secret);
+  }));
+});

@@ -7,10 +7,15 @@
     "start": "node server.js",
     "dev": "node server.js",
     "test": "node test/game.test.js",
-    "test:e2e": "node test/browser.test.cjs"
+    "test:e2e": "node test/browser.test.cjs",
+    "test:staging": "node test/staging.test.cjs"
   },
   "dependencies": {
-    "express": "^4.21.0",
+    "express": "^4.22.3",
+    "proxy-addr": "^2.0.8",
     "socket.io": "^4.7.5"
+  },
+  "devDependencies": {
+    "axe-core": "^4.14.1"
   }
 }

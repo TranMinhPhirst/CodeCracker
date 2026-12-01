@@ -3,6 +3,8 @@ const http = require('http');
 const { Server } = require('socket.io');
 const path = require('path');
 const { randomBytes, randomUUID } = require('node:crypto');
+const { isIP } = require('node:net');
+const proxyAddress = require('proxy-addr');
 
 function genRoomId() {
   const c = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
@@ -104,12 +106,17 @@ function createGameServer({
   maxConnectionsPerIp = 50,
   maxRooms = 1000,
   maxSessions = 10000,
+  maxRoomHistory = 480,
   rateLimitMax = 150,
-  rateLimitWindowMs = 5000
+  rateLimitWindowMs = 5000,
+  trustProxy = process.env.TRUST_PROXY || false,
+  allowedOrigins = (process.env.CORS_ORIGIN || process.env.RENDER_EXTERNAL_URL || '')
+    .split(',').map(origin => origin.trim()).filter(Boolean)
 } = {}) {
   const app = express();
   app.disable('x-powered-by');
-  app.set('trust proxy', process.env.TRUST_PROXY ?? 1);
+  app.set('trust proxy', trustProxy);
+  const isTrustedProxy = app.get('trust proxy fn');
   app.use((req, res, next) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('X-Frame-Options', 'DENY');
@@ -123,12 +130,34 @@ function createGameServer({
   });
 
   const server = http.createServer(app);
-  const corsOrigins = process.env.CORS_ORIGIN
-    ? process.env.CORS_ORIGIN.split(',').map(origin => origin.trim()).filter(Boolean)
-    : null;
+  const browserOrigins = new Set(allowedOrigins.map(value => {
+    const url = new URL(value);
+    if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password ||
+        url.pathname !== '/' || url.search || url.hash) {
+      throw new Error('CORS_ORIGIN must contain only HTTP(S) origins');
+    }
+    return url.origin;
+  }));
+  function allowsOrigin(request) {
+    const { origin, host } = request.headers;
+    // Same-origin polling and native clients can omit the browser Origin header.
+    if (origin === undefined) return true;
+    if (browserOrigins.size) return browserOrigins.has(origin);
+    const forwardedHttps = isTrustedProxy(request.socket.remoteAddress, 0) && request.headers['x-forwarded-proto'] === 'https';
+    const scheme = request.socket.encrypted || forwardedHttps ? 'https' : 'http';
+    return Boolean(host) && origin === scheme + '://' + host;
+  }
   const io = new Server(server, {
     maxHttpBufferSize: 16 * 1024,
-    ...(corsOrigins ? { cors: { origin: corsOrigins, credentials: true } } : {})
+    allowRequest: (request, callback) => callback(null, allowsOrigin(request)),
+    ...(browserOrigins.size ? { cors: { origin: [...browserOrigins], credentials: true } } : {})
+  });
+  io.engine.use((request, response, next) => {
+    // Engine.IO calls allowRequest on new sessions. Check existing-session upgrades too.
+    if (request.headers.upgrade?.toLowerCase() === 'websocket' && !allowsOrigin(request)) {
+      return next(new Error('Origin is not allowed'));
+    }
+    next();
   });
   const soloGames = new Map();
   const sessions = new Map();
@@ -138,7 +167,15 @@ function createGameServer({
   const connectionsByIp = new Map();
 
   app.get('/health', (req, res) => {
-    res.json({ ok: true, rooms: rooms.size, sessions: sessions.size, uptime: Math.floor(process.uptime()) });
+    const revision = process.env.RENDER_GIT_COMMIT;
+    res.set('Cache-Control', 'no-store');
+    res.json({
+      ok: true,
+      rooms: rooms.size,
+      sessions: sessions.size,
+      uptime: Math.floor(process.uptime()),
+      ...(/^[a-f0-9]{40}$/i.test(revision ?? '') ? { revision } : {})
+    });
   });
   app.use(express.static(path.join(__dirname, 'public')));
 
@@ -308,6 +345,7 @@ function createGameServer({
       ...turnInfo(room),
       subMode: room.subMode,
       max: MODES[room.subMode].roomMax,
+      historyLimit: maxRoomHistory,
       playerCount: room.players.length,
       players: playersInfo(room)
     });
@@ -317,6 +355,7 @@ function createGameServer({
     room.notice = undefined;
     room.seats = new Map(room.players.map((player, index) => [player.id, index + 1]));
     room.history = [];
+    room.guessCount = 0;
     room.secrets.clear();
     room.winners.clear();
     room.turn = 0;
@@ -389,7 +428,8 @@ function createGameServer({
   function snapshot(room, player) {
     return { ...turnInfo(room), ...lobbyInfo(room, player), playerCount: room.players.length,
       inLobby: room.phase === 'waiting' || room.returned.has(player.id),
-      history: room.history, secretSet: room.secrets.has(player.id), result: room.lastResults?.get(player.id) };
+      history: room.history, historyLimit: maxRoomHistory,
+      secretSet: room.secrets.has(player.id), result: room.lastResults?.get(player.id) };
   }
 
   function updatePresence(room, departed) {
@@ -413,11 +453,8 @@ function createGameServer({
   }
 
   function getClientIp(transport) {
-    const forwarded = transport.handshake.headers['x-forwarded-for'];
-    if (typeof forwarded === 'string' && forwarded.trim()) {
-      return forwarded.split(',')[0].trim();
-    }
-    return transport.handshake.address || 'unknown';
+    const address = proxyAddress(transport.request, isTrustedProxy);
+    return isIP(address) ? address : transport.conn.remoteAddress || 'unknown';
   }
 
   io.use((transport, next) => {
@@ -674,8 +711,9 @@ function createGameServer({
       if (won) room.winners.add(socket.id);
       const broadcast = {
         playerNumber: playerNumber(room, socket), nickname: displayName(room, socket), guess, result, subMode: room.subMode,
-        maxAttempts: MODES[room.subMode].roomMax
+      maxAttempts: MODES[room.subMode].roomMax, guessNumber: ++room.guessCount
       };
+    if (room.history.length >= maxRoomHistory) room.history.shift();
       room.history.push(broadcast);
       io.to(room.id).emit('guess-broadcast-2p', broadcast);
       reply(ack);
@@ -713,12 +751,22 @@ function createGameServer({
 if (require.main === module) {
   const { server, close } = createGameServer();
   const port = process.env.PORT || 3000;
-  server.listen(port, () => console.log('Server: http://localhost:' + port));
-  const shutdown = (signal) => {
+  server.listen(port, process.env.HOST, () => console.log('Code Cracker listening on port ' + server.address().port));
+  let shuttingDown = false;
+  const shutdown = async (signal) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
     console.log(`Received ${signal}, shutting down...`);
-    close();
-    server.close(() => process.exit(0));
-    setTimeout(() => process.exit(0), 5000).unref();
+    const deadline = setTimeout(() => {
+      console.error('Shutdown timed out');
+      process.exit(1);
+    }, 5000);
+    deadline.unref();
+    try {
+      await close();
+    } finally {
+      clearTimeout(deadline);
+    }
   };
   process.on('SIGTERM', () => shutdown('SIGTERM'));
   process.on('SIGINT', () => shutdown('SIGINT'));

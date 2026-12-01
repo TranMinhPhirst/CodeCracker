@@ -9,6 +9,19 @@ const { once } = require('node:events');
 const { createGameServer } = require('../server');
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
 
+async function auditAccessibility(page, screen) {
+  const source = await fs.readFile(require.resolve('axe-core/axe.min.js'), 'utf8');
+  await page.run(source + '\n;void 0;');
+  const result = await page.send('Runtime.evaluate', {
+    expression: `axe.run({runOnly:{type:"tag",values:["wcag2a","wcag2aa","wcag21a","wcag21aa","wcag22aa"]}}).then(({violations}) =>
+      violations.map(({id,nodes}) => ({id,targets:nodes.map(({target})=>target)})))`,
+    awaitPromise: true,
+    returnByValue: true
+  });
+  assert.ok(!result.exceptionDetails, JSON.stringify(result));
+  assert.deepEqual(result.result.value, [], 'Accessibility violations on ' + screen);
+}
+
 (async () => {
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'codecracker-e2e-'));
   const game = process.env.CODECRACKER_TEST_URL ? null : createGameServer();
@@ -17,8 +30,15 @@ const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
     await once(game.server, 'listening');
   }
   const base = process.env.CODECRACKER_TEST_URL || 'http://127.0.0.1:' + game.server.address().port;
-  const chrome = spawn(process.env.CHROME_PATH || 'C:/Program Files/Google/Chrome/Application/chrome.exe',
-    ['--headless', '--disable-gpu', '--no-first-run', '--remote-debugging-port=0', '--user-data-dir=' + directory],
+  const defaultChrome = {
+    win32: 'C:/Program Files/Google/Chrome/Application/chrome.exe',
+    darwin: '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'
+  };
+  const chrome = spawn(process.env.CHROME_PATH || defaultChrome[process.platform] || 'google-chrome',
+    ['--headless', '--disable-gpu', '--no-first-run', '--remote-debugging-port=0', '--user-data-dir=' + directory,
+      ...(process.env.CODECRACKER_TEST_CA_PIN
+        ? ['--ignore-certificate-errors-spki-list=' + process.env.CODECRACKER_TEST_CA_PIN]
+        : [])],
     { windowsHide: true });
   const pages = [];
   let browser;
@@ -32,7 +52,7 @@ const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
     assert.ok(debug, 'Chromium did not start. Configure CHROME_PATH.');
     const endpoint = 'http://127.0.0.1:' + debug.trim().split(String.fromCharCode(10))[0];
 
-    async function page() {
+    async function page({ pollingOnly = false } = {}) {
       const tab = await fetch(endpoint + '/json/new?about:blank', { method: 'PUT' }).then(r => r.json());
       const ws = new WebSocket(tab.webSocketDebuggerUrl);
       await once(ws, 'open');
@@ -74,9 +94,17 @@ const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
       await send('Runtime.enable');
       await send('Page.enable');
       await send('Emulation.setFocusEmulationEnabled', { enabled: true });
-      await send('Page.addScriptToEvaluateOnNewDocument', { source:
-        'window.qaEvents=[];Object.defineProperty(window,"io",{configurable:true,set(fn){Object.defineProperty(window,"io",{configurable:true,value:function(...args){const s=fn(...args);window.qaSocket=s;s.onAny((event,data)=>qaEvents.push({event,data}));return s;}});}});'
-      });
+      await send('Page.addScriptToEvaluateOnNewDocument', { source: `
+        window.qaEvents = [];
+        Object.defineProperty(window, 'io', { configurable: true, set(fn) {
+          Object.defineProperty(window, 'io', { configurable: true, value(options) {
+            const socket = fn(${pollingOnly} ? { ...options, transports: ['polling'] } : options);
+            window.qaSocket = socket;
+            socket.onAny((event, data) => qaEvents.push({ event, data }));
+            return socket;
+          } });
+        } });
+      ` });
       await send('Page.navigate', { url: base });
       await until('window.qaSocket?.connected');
       const result = { ws, send, run, click, until, errors };
@@ -87,6 +115,7 @@ const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
     for (let index = 0; index < 4; index++) {
       const p = await page();
       if (index === 0) {
+        await auditAccessibility(p, 'menu');
         await p.click('#btn-1p');
         await p.until('document.querySelector("#game-screen").classList.contains("active")');
         await p.run('window.confirm = () => true');
@@ -101,6 +130,7 @@ const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
       await p.click('#btn-2p');
     }
     const host = pages[0];
+    await host.until('qaSocket.io.engine.transport.name === "websocket"');
     await host.click('#btn-create-room');
     const code = await host.until('document.querySelector("#room-code-display").textContent.match(/^[A-Z2-9]{5}$/)?.[0]');
     await host.run('Object.defineProperty(navigator, "clipboard", {configurable:true, value:{writeText: async value => window.qaCopied = value}})');
@@ -122,13 +152,28 @@ const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
     assert.equal(await host.run('document.querySelectorAll("#players-list-box .kick-player").length'), 3);
     assert.equal(await pages[1].run('document.querySelectorAll("#players-list-box .kick-player").length'), 0);
     await host.until('document.querySelector("#players-list-box").textContent.includes("<Bình>")');
+    await auditAccessibility(host, 'lobby');
     assert.equal(await host.run('document.querySelector("#players-list-box bình") !== null'), false);
     for (const width of [320,390]) {
       await host.send('Emulation.setDeviceMetricsOverride', {width,height:900,deviceScaleFactor:1,mobile:false});
       assert.ok(await host.run('document.documentElement.scrollWidth<=document.documentElement.clientWidth'), 'Overflow at ' + width + 'px: ' + JSON.stringify(await host.run('Array.from(document.querySelectorAll("#app *")).filter(e=>e.getBoundingClientRect().right>innerWidth).map(e=>e.className).slice(0,8)')));
     }
+    await host.send('Emulation.setDeviceMetricsOverride', {width:390,height:400,deviceScaleFactor:1,mobile:false});
     await host.click('#btn-start-host');
     for (const p of pages) await p.until('document.querySelector("#game-screen").classList.contains("active")');
+    assert.ok(await host.run('document.activeElement.id === "guess-code"'));
+    assert.ok(await host.run('document.querySelector("#btn-guess").getBoundingClientRect().bottom <= innerHeight'),
+      'The submit button should be reachable immediately when the short viewport focuses the guess input');
+    await auditAccessibility(host, 'game at 390 × 400');
+    await pages[1].run('qaSocket.disconnect();true');
+    await host.until('document.querySelector("#turn-indicator-text").textContent.includes("Tạm dừng")');
+    assert.ok(await host.run('document.activeElement.id === "turn-indicator"'),
+      'A pause should move focus from the hidden guess form to the visible pause status');
+    await pages[1].run('qaSocket.connect();true');
+    await pages[1].until('qaEvents.some(e=>e.event==="session-restored") && qaSocket.connected');
+    await host.until('document.activeElement.id === "guess-code"');
+    assert.equal(await pages[1].run('document.querySelectorAll("#grid-1p .guess-row").length'), 0);
+    await host.send('Emulation.setDeviceMetricsOverride', {width:390,height:900,deviceScaleFactor:1,mobile:false});
     for (const p of pages) {
       assert.equal(await p.run('document.querySelectorAll("#turn-roster li").length'), 4);
       assert.ok(await p.run('document.querySelector("#turn-roster [aria-current]").textContent.includes("Đến lượt")'));
@@ -139,10 +184,6 @@ const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
     await pages[2].until('window.qaSocket?.connected && document.querySelector("#game-screen").classList.contains("active")');
     assert.equal(await pages[2].run('qaEvents.find(e=>e.event==="session-restored").data.playerNumber'), 3);
     assert.ok(await pages[2].run('document.querySelector("#turn-roster .p3").textContent.includes("<Bình>")'));
-
-    await pages[1].run('qaSocket.io.engine.close();true');
-    await pages[1].until('qaEvents.some(e=>e.event==="session-restored") && qaSocket.connected');
-    assert.equal(await pages[1].run('document.querySelectorAll("#grid-1p .guess-row").length'), 0);
 
     const permutations = [];
     function permute(prefix, remaining) {
@@ -161,11 +202,12 @@ const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
       const name = ['WWWWWWWWWWWWWWWWWWWW', 'An', '<Bình>', 'Chi'][turn - 1];
       assert.equal(await host.run('document.querySelector("#grid-1p .guess-row:last-child .player-tag-badge").textContent'), name);
       const result = await host.run('qaEvents.filter(e=>e.event==="guess-broadcast-2p").at(-1).data.result');
-      if (index === 5) {
-        // Brief transport failure must pause and restore without losing history.
+      if (index === 0) {
+        // Count new restoration events so an earlier reconnect cannot satisfy this check.
+        const restores = await pages[1].run('qaEvents.filter(e=>e.event==="session-restored").length');
         await pages[1].run('qaSocket.io.engine.close();true');
-        await pages[1].until('qaEvents.some(e=>e.event==="session-restored") && qaSocket.connected');
-        assert.equal(await pages[1].run('document.querySelectorAll("#grid-1p .guess-row").length'), 6);
+        await pages[1].until('qaEvents.filter(e=>e.event==="session-restored").length > ' + restores + ' && qaSocket.connected');
+        assert.equal(await pages[1].run('document.querySelectorAll("#grid-1p .guess-row").length'), 1);
       }
       if (result === 5) { winner = turn; break; }
       await host.until('qaEvents.filter(e=>e.event==="turn-update"||e.event==="room-presence").at(-1).data.currentTurn!==' + turn);
@@ -174,6 +216,7 @@ const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
     await host.send('Emulation.setDeviceMetricsOverride', {width:320,height:900,deviceScaleFactor:1,mobile:false});
     assert.ok(await host.run('document.documentElement.scrollWidth<=document.documentElement.clientWidth'));
     for (const p of pages) await p.until('document.querySelector("#result-screen").classList.contains("active")');
+    await auditAccessibility(host, 'result');
     assert.ok(await host.run('document.querySelector("#session-scores").textContent.includes("1 thắng")'));
     await pages[3].click('#btn-rematch');
     await pages[3].until('document.querySelector("#lobby-notice").textContent.includes("xem xong")');
@@ -262,6 +305,7 @@ const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
     }
     for (const [p, code] of [[host, '0001'], [opponent, '0002']]) {
       await p.until('document.querySelector("#secret-screen").classList.contains("active")');
+      if (p === host) await auditAccessibility(p, 'secret entry');
       await submitDigits(p, '#secret-form', '#secret-code', code);
     }
     await host.until('document.querySelector("#game-screen").classList.contains("active")');
@@ -274,8 +318,14 @@ const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
     await host.until('document.querySelector("#result-screen").classList.contains("active")');
     assert.equal(await host.run('Array.from(document.querySelectorAll(".secret-label"), label => label.textContent).join(", ")'), 'Mật mã của Minh, Mật mã của Chi');
 
+    const pollingPage = await page({ pollingOnly: true });
+    assert.equal(await pollingPage.run('qaSocket.io.engine.transport.name'), 'polling');
+    await pollingPage.click('#btn-1p');
+    await pollingPage.until('qaEvents.some(({event}) => event === "game-started-1p")');
+    assert.equal(await pollingPage.run('qaSocket.io.engine.transport.name'), 'polling');
+
     for (const p of pages) assert.equal(p.errors.length, 0, JSON.stringify(p.errors));
-    console.log('PASS four-player UI, names on turns, guess history and results, invite, reconnect, rematch, responsive, random queue and host kick');
+    console.log('PASS four-player UI, invite, reconnect, rematch, responsive, random queue, host kick, WebSocket, polling and axe on five screens');
     browser = new WebSocket('ws://127.0.0.1:' + debug.trim().split(String.fromCharCode(10))[0] + debug.trim().split(String.fromCharCode(10))[1]);
     await once(browser, 'open');
     browser.send(JSON.stringify({ id:1, method:'Browser.close' }));
